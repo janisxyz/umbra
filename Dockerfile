@@ -16,7 +16,7 @@
 # Dependabot propose the bumps.
 
 # ---------------------------------------------------------------- web ----
-FROM node:22-bookworm-slim AS web
+FROM node:26-bookworm-slim AS web
 WORKDIR /build/web
 
 # Install dependencies first so this layer is cached until the manifest
