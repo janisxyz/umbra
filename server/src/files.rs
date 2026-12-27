@@ -12,8 +12,8 @@
 //!    Chunk bytes are written straight to their final storage keys
 //!    (see [`crate::storage`]), so completion needs no object moves.
 //! 2. `PUT /api/uploads/{id}/chunks/{idx}` — raw ciphertext chunk,
-//!    at most 4 MiB + 64 KiB. Re-putting an index the server already
-//!    holds at the same size is a no-op success.
+//!    at most 4 MiB + 64 KiB. Re-putting an index rewrites it (no
+//!    chunk hash exists to prove a same-size re-put identical).
 //! 3. `POST /api/uploads/{id}/complete` — verifies every chunk arrived,
 //!    the received ciphertext total matches the declared `cipherBytes`,
 //!    and the user's quota; then creates the node, deletes the upload
@@ -34,7 +34,9 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{
+    STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
+};
 use base64::Engine as _;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -51,7 +53,17 @@ use crate::AppState;
 pub const PLAIN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum accepted ciphertext chunk: 4 MiB plaintext + 64 KiB slack for
 /// the IV, GCM tag, and future overhead changes (contract bound).
-pub const MAX_CHUNK_BYTES: usize = PLAIN_CHUNK_BYTES + 64 * 1024;
+/// Single-sourced from the storage layer, which enforces the same
+/// bound on stored objects.
+pub const MAX_CHUNK_BYTES: usize = crate::storage::MAX_CHUNK_OBJECT_BYTES;
+/// AES-KW-wrapped 256-bit file key, pinned exactly (32 + 8 bytes of
+/// KW integrity overhead). A range would accept wraps of weaker
+/// (128/192-bit) keys.
+const WRAPPED_KEY_BYTES: usize = 40;
+/// Cap on concurrent incomplete uploads per user. Declared in-flight
+/// ciphertext counts against quota (see `create_upload`), and this
+/// bounds the accounting and row growth.
+const MAX_CONCURRENT_UPLOADS: i64 = 100;
 /// Minimum ciphertext chunk: 12-byte IV + 16-byte GCM tag (empty
 /// plaintext chunk). Anything smaller cannot be a valid chunk.
 pub const MIN_CHUNK_BYTES: usize = 12 + 16;
@@ -81,9 +93,14 @@ pub(crate) fn parse_uuid(value: &str, field: &str) -> ApiResult<String> {
     if value.len() != 36 {
         return Err(ApiError::bad_request(format!("{field} must be a UUID")));
     }
-    uuid::Uuid::parse_str(value)
-        .map(|id| id.to_string())
-        .map_err(|_| ApiError::bad_request(format!("{field} must be a UUID")))
+    let id = uuid::Uuid::parse_str(value)
+        .map_err(|_| ApiError::bad_request(format!("{field} must be a UUID")))?;
+    // The nil UUID is predictable and never legitimately generated;
+    // accepting it would let anyone squat a known node/share id.
+    if id.is_nil() {
+        return Err(ApiError::bad_request(format!("{field} must be a UUID")));
+    }
+    Ok(id.to_string())
 }
 
 /// Validate a base64 field: it must decode (standard or URL-safe,
@@ -96,6 +113,7 @@ pub(crate) fn validate_b64(field: &str, value: &str, min: usize, max: usize) -> 
     }
     let decoded = STANDARD
         .decode(value)
+        .or_else(|_| STANDARD_NO_PAD.decode(value))
         .or_else(|_| URL_SAFE.decode(value))
         .or_else(|_| URL_SAFE_NO_PAD.decode(value))
         .map_err(|_| ApiError::bad_request(format!("{field} must be base64")))?;
@@ -112,6 +130,22 @@ pub(crate) fn validate_b64(field: &str, value: &str, min: usize, max: usize) -> 
 pub(crate) fn validate_meta(iv_field: &str, iv: &str, ct_field: &str, ct: &str) -> ApiResult<()> {
     validate_b64(iv_field, iv, META_IV_BYTES, META_IV_BYTES)?;
     validate_b64(ct_field, ct, 16, MAX_META_CT_BYTES)
+}
+
+/// Sanity-check a chunk fetched from storage before serving it: it
+/// must be within the same size bounds uploads are held to. An
+/// out-of-bounds object means backend tampering/corruption; serving
+/// it would hand the client bytes that cannot be a valid chunk (and,
+/// unbounded, a memory/bandwidth vector). The storage layer already
+/// caps size; this is defense in depth at the serving boundary.
+pub(crate) fn check_stored_chunk(bytes: &Bytes) -> ApiResult<()> {
+    if bytes.len() < MIN_CHUNK_BYTES || bytes.len() > MAX_CHUNK_BYTES {
+        return Err(ApiError::internal(anyhow::anyhow!(
+            "stored chunk has invalid size {}",
+            bytes.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Map a storage failure to an API error: a missing object is a 404,
@@ -298,6 +332,17 @@ async fn create_folder(
             }
             return Err(ApiError::conflict("node already exists"));
         }
+        // An in-flight upload for this id would complete into a
+        // conflict and its chunks share this node's storage prefix;
+        // refuse the folder until the upload is aborted/completed.
+        let upload_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM uploads WHERE node_id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if upload_exists {
+            return Err(ApiError::conflict("node already exists"));
+        }
         tx.execute(
             "INSERT INTO nodes (id, user_id, kind, meta_iv, meta_ct, wrapped_key,
                                 cipher_bytes, chunk_count, created_at, updated_at)
@@ -372,7 +417,10 @@ async fn delete_node(
         .await
         .map_err(storage_api_err)?;
     state.db.with_conn(|conn| -> ApiResult<()> {
-        conn.execute("DELETE FROM shares WHERE node_id = ?1", params![id])?;
+        conn.execute(
+            "DELETE FROM shares WHERE node_id = ?1 AND user_id = ?2",
+            params![id, user.user_id],
+        )?;
         conn.execute(
             "DELETE FROM nodes WHERE id = ?1 AND user_id = ?2",
             params![id, user.user_id],
@@ -411,6 +459,7 @@ async fn download_chunk(
         .get_chunk(&chunk_key(&user.user_id, &id, idx))
         .await
         .map_err(storage_api_err)?;
+    check_stored_chunk(&bytes)?;
     Ok(chunk_response(bytes))
 }
 
@@ -552,7 +601,27 @@ async fn create_upload(
                 },
             ));
         }
-        check_quota(conn, &user.user_id, cipher_bytes)?;
+        // Declared in-flight ciphertext counts against quota, not
+        // just completed nodes: otherwise N parallel uploads each
+        // sized to the full quota (none ever completed) fill storage
+        // far beyond quota. Resuming an existing upload above does
+        // not re-charge; it is already in this sum.
+        let (inflight_count, inflight_bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(cipher_bytes), 0)
+             FROM uploads WHERE user_id = ?1",
+            params![user.user_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if inflight_count >= MAX_CONCURRENT_UPLOADS {
+            return Err(ApiError::conflict(
+                "too many uploads in progress; finish or abort some first",
+            ));
+        }
+        check_quota(
+            conn,
+            &user.user_id,
+            inflight_bytes.saturating_add(cipher_bytes),
+        )?;
         let upload_id = new_id();
         conn.execute(
             "INSERT INTO uploads (id, user_id, node_id, total_chunks, cipher_bytes,
@@ -585,8 +654,14 @@ struct ReceivedResponse {
 
 /// `PUT /api/uploads/{id}/chunks/{idx}` — store one raw ciphertext
 /// chunk. The object is written before its `upload_chunks` row, so a
-/// recorded chunk always has its bytes in storage; re-putting an index
-/// already held at the same size skips the storage write entirely.
+/// recorded chunk always has its bytes in storage. Re-putting an index
+/// always rewrites the object: the server holds no chunk hash, so a
+/// same-size re-put cannot be assumed identical — skipping the write
+/// would silently keep corrupted/tampered bytes while telling the
+/// client the new ones were stored. Cumulative received bytes are
+/// capped at the declared `cipherBytes` (leaving room for the minimum
+/// size of chunks still outstanding), so storage use cannot exceed
+/// what quota accounting charged for this upload.
 async fn put_chunk(
     State(state): State<AppState>,
     user: AuthUser,
@@ -608,32 +683,38 @@ async fn put_chunk(
         .map_err(|_| ApiError::bad_request("chunk index out of range"))?;
     let size = body.len() as i64;
 
-    let (node_id, already_held) = state.db.with_conn(|conn| -> ApiResult<(String, bool)> {
+    let node_id = state.db.with_conn(|conn| -> ApiResult<String> {
         let upload =
             fetch_own_upload(conn, &upload_id, &user.user_id)?.ok_or(ApiError::NotFound)?;
         if idx >= upload.total_chunks.max(0) as u64 {
             return Err(ApiError::bad_request("chunk index out of range"));
         }
-        let held: Option<i64> = conn
-            .query_row(
-                "SELECT cipher_bytes FROM upload_chunks
-                 WHERE upload_id = ?1 AND idx = ?2",
-                params![upload_id, idx_i64],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok((upload.node_id, held == Some(size)))
+        let (other_count, other_bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(cipher_bytes), 0)
+             FROM upload_chunks WHERE upload_id = ?1 AND idx != ?2",
+            params![upload_id, idx_i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let outstanding = (upload.total_chunks - 1 - other_count).max(0);
+        let projected = other_bytes
+            .saturating_add(size)
+            .saturating_add(outstanding.saturating_mul(MIN_CHUNK_BYTES as i64));
+        if projected > upload.cipher_bytes {
+            return Err(ApiError::bad_request(
+                "chunk sizes exceed the declared cipherBytes",
+            ));
+        }
+        Ok(upload.node_id)
     })?;
 
     let key = chunk_key(&user.user_id, &node_id, idx);
-    if !already_held {
-        // DB lock is not held across storage I/O.
-        state
-            .storage
-            .put_chunk(&key, body)
-            .await
-            .map_err(storage_api_err)?;
-    }
+    // DB lock is not held across storage I/O. Always write, even on
+    // re-put (see the handler doc comment).
+    state
+        .storage
+        .put_chunk(&key, body)
+        .await
+        .map_err(storage_api_err)?;
 
     let received = state.db.with_conn(|conn| -> ApiResult<Vec<u64>> {
         // Re-verify the upload still exists: it may have been aborted
@@ -680,9 +761,12 @@ async fn complete_upload(
 ) -> ApiResult<(StatusCode, Json<NodeOut>)> {
     let upload_id = parse_uuid(&upload_id, "id")?;
     validate_meta("metaIv", &req.meta_iv, "metaCt", &req.meta_ct)?;
-    // AES-KW of a 256-bit file key is 40 bytes; accept a small range so
-    // a future key size does not need a server change, but cap abuse.
-    validate_b64("wrappedKey", &req.wrapped_key, 32, 128)?;
+    validate_b64(
+        "wrappedKey",
+        &req.wrapped_key,
+        WRAPPED_KEY_BYTES,
+        WRAPPED_KEY_BYTES,
+    )?;
     let now = now_unix();
 
     let (status, node) = state.db.with_tx(|tx| -> ApiResult<(StatusCode, NodeOut)> {
@@ -814,9 +898,26 @@ mod tests {
             parse_uuid(upper, "id").unwrap(),
             "550e8400-e29b-41d4-a716-446655440000"
         );
-        for bad in ["", "not-a-uuid", "550e8400e29b41d4a716446655440000", "../etc"] {
+        for bad in [
+            "",
+            "not-a-uuid",
+            "550e8400e29b41d4a716446655440000",
+            "../etc",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
             assert!(parse_uuid(bad, "id").is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn stored_chunk_size_bounds_and_b64_variants() {
+        assert!(check_stored_chunk(&Bytes::from(vec![0u8; MIN_CHUNK_BYTES])).is_ok());
+        assert!(check_stored_chunk(&Bytes::from(vec![0u8; MIN_CHUNK_BYTES - 1])).is_err());
+        assert!(check_stored_chunk(&Bytes::from(vec![0u8; MAX_CHUNK_BYTES + 1])).is_err());
+        // Standard alphabet without padding is accepted like the
+        // other encodings ("+/8" is 0xfb 0xff).
+        assert!(validate_b64("f", "+/8", 2, 2).is_ok());
+        assert!(validate_b64("f", "+/8=", 2, 2).is_ok());
     }
 
     #[test]

@@ -1,0 +1,71 @@
+# Umbra production TLS termination (docker compose --profile tls).
+#
+# BEFORE FIRST USE: replace files.example.com below with your real
+# domain. It must resolve to this host and ports 80/443 must reach it.
+# The placeholder cannot obtain a certificate, so an unedited file
+# fails closed instead of serving something insecure.
+#
+# This file contains no secrets and is meant to be committed/reviewed.
+# (ACME account keys and certificates live in the caddy-data volume.)
+
+{
+	# No admin API: nothing — in particular not the app container on
+	# the same Docker network — may reconfigure the proxy at runtime.
+	# Apply Caddyfile changes by restarting the caddy container.
+	admin off
+
+	# Uncomment and set a real address to get Let's Encrypt expiry /
+	# account notices:
+	# email you@example.com
+}
+
+files.example.com {
+	# TLS 1.2+ only, explicitly (this is also Caddy's strong default;
+	# stating it prevents a future default change from weakening it).
+	# Automatic HTTPS provides the certificate and the HTTP->HTTPS
+	# redirect on port 80.
+	tls {
+		protocols tls1.2 tls1.3
+		curves x25519 secp256r1 secp384r1
+	}
+
+	# HSTS is set by the app in production mode; see below.
+	# All other security headers (CSP, X-Content-Type-Options,
+	# Referrer-Policy, X-Frame-Options, COOP/CORP, Permissions-Policy)
+	# are set by the app itself on every response and pass through
+	# untouched — do not duplicate them here, or responses will carry
+	# conflicting duplicate headers. HSTS is emitted by the app itself
+	# in production mode (max-age=63072000; includeSubDomains; preload)
+	# and must not be duplicated here with a weaker value.
+	header {
+		-Server
+	}
+
+	reverse_proxy umbra:8080 {
+		# Overwrite (never append to / trust) client-supplied
+		# forwarding headers. The app runs with
+		# UMBRA_BEHIND_TLS_PROXY=1 and trusts these values for the
+		# client IP / scheme, so they must describe the real
+		# connection to Caddy, not whatever the client claimed.
+		# (Caddy sets X-Forwarded-For/-Proto/-Host by default; being
+		# explicit pins the behaviour against default changes.)
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+
+		transport http {
+			dial_timeout 5s
+			# Bounds time-to-first-byte from the app only; large
+			# chunk up/downloads stream after headers arrive.
+			response_header_timeout 60s
+		}
+	}
+
+	# Deliberately no `encode`: payloads are encrypted chunks
+	# (incompressible) and compression of authenticated HTML/API
+	# responses is a needless side-channel surface.
+	# Deliberately no access `log`: request paths/IPs are metadata a
+	# zero-knowledge service should not accumulate by default. Enable
+	# temporarily for debugging, then remove it again.
+}

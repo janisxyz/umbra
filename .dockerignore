@@ -1,5 +1,41 @@
+# Build context is only what the Dockerfile COPYs (web/, server/).
+# Everything else — especially secrets and live data — stays out, so it
+# can neither leak into an image layer nor bust the build cache.
+.git
+.github
+docs
+screenshots
+scripts
+README.md
+SECURITY.md
+LICENSE
+Dockerfile
+docker-compose.yml
+Caddyfile
+
+# Secrets / local config (never in an image)
+.env
+.env.*
+**/.env
+**/.env.*
+secrets/
+*.pem
+*.key
+
+# Runtime data / backups
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+umbra-backup-*.tar.gz
+*.tar.gz.bak
+
+# Build outputs (rebuilt inside the image from lockfiles)
 server/target
 web/node_modules
 web/dist
-data/
-.git
+web/.vite
+coverage/
+*.log

@@ -11,6 +11,9 @@
 //! file keys, so its disclosure does not weaken zero-knowledge storage;
 //! it only removes the second factor. See SECURITY.md.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use sha1::Sha1;
@@ -40,39 +43,103 @@ pub fn otpauth_url(secret_b32: &str, account: &str, issuer: &str) -> String {
         "otpauth://totp/{}:{}?secret={}&issuer={}&algorithm=SHA1&digits={}&period={}",
         percent_encode(issuer),
         percent_encode(account),
-        secret_b32,
+        percent_encode(secret_b32),
         percent_encode(issuer),
         DIGITS,
         PERIOD_SECS,
     )
 }
 
-/// The 6-digit code for the time step containing `unix_secs`.
-/// Returns `None` if `secret_b32` is not valid base32.
-pub fn code_at(secret_b32: &str, unix_secs: i64) -> Option<String> {
+/// Decode a stored secret, pinning its length to exactly
+/// [`SECRET_BYTES`]. Anything else — empty, truncated, or a short
+/// secret an attacker could brute-force — fails closed rather than
+/// verifying codes against a weak/known key (an empty secret's codes
+/// are computable by anyone).
+fn decode_secret(secret_b32: &str) -> Option<Vec<u8>> {
     let secret = base32_decode(secret_b32)?;
+    (secret.len() == SECRET_BYTES).then_some(secret)
+}
+
+/// The 6-digit code for the time step containing `unix_secs`.
+/// Returns `None` if `secret_b32` is not a valid full-length secret.
+pub fn code_at(secret_b32: &str, unix_secs: i64) -> Option<String> {
+    let secret = decode_secret(secret_b32)?;
     Some(hotp(&secret, counter_for(unix_secs)))
 }
 
-/// Verify `code` against the secret at `unix_secs`, accepting ±1 step.
-/// Comparison is constant-time over all three candidates; malformed
-/// codes (not exactly 6 ASCII digits) and malformed secrets fail closed.
-pub fn verify(secret_b32: &str, code: &str, unix_secs: i64) -> bool {
+/// Verify `code` against the secret at `unix_secs`, accepting ±1 step,
+/// and return the time-step counter that matched. Callers that need
+/// replay resistance persist the returned counter per user and reject
+/// any code whose counter is not strictly greater than the last
+/// accepted one (see [`ReplayGuard`]); without that, one observed code
+/// is reusable for its whole ±1-step validity (~90 s) across login,
+/// confirm, password change, and disable. Comparison is constant-time
+/// over all three candidates; malformed codes (not exactly 6 ASCII
+/// digits) and malformed/short secrets fail closed.
+pub fn verify_counter(secret_b32: &str, code: &str, unix_secs: i64) -> Option<u64> {
     if code.len() != DIGITS as usize || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let Some(secret) = base32_decode(secret_b32) else {
-        return false;
-    };
+    let secret = decode_secret(secret_b32)?;
     let counter = counter_for(unix_secs);
     // Evaluate all three candidates without early exit so timing does
     // not reveal which step matched.
     let mut matched = subtle::Choice::from(0u8);
+    let mut matched_counter: u64 = 0;
     for offset in [-1i64, 0, 1] {
-        let candidate = hotp(&secret, counter.wrapping_add(offset as u64));
-        matched |= candidate.as_bytes().ct_eq(code.as_bytes());
+        let candidate_counter = counter.wrapping_add(offset as u64);
+        let candidate = hotp(&secret, candidate_counter);
+        // At counter 0 there is no previous step; the wrapping
+        // candidate (u64::MAX) must never match.
+        let in_range = subtle::Choice::from((counter > 0 || offset >= 0) as u8);
+        let hit = candidate.as_bytes().ct_eq(code.as_bytes()) & in_range;
+        // Branchless select of the matched counter.
+        let mask = 0u64.wrapping_sub(hit.unwrap_u8() as u64);
+        matched_counter = (matched_counter & !mask) | (candidate_counter & mask);
+        matched |= hit;
     }
-    matched.unwrap_u8() == 1
+    (matched.unwrap_u8() == 1).then_some(matched_counter)
+}
+
+/// Verify `code` against the secret at `unix_secs`, accepting ±1 step.
+/// Prefer [`verify_counter`] + replay tracking at login; this boolean
+/// form cannot distinguish a fresh code from a replayed one.
+pub fn verify(secret_b32: &str, code: &str, unix_secs: i64) -> bool {
+    verify_counter(secret_b32, code, unix_secs).is_some()
+}
+
+/// In-memory TOTP replay guard: remembers the highest accepted
+/// time-step counter per key (user id) and rejects any code at or
+/// below it, so a single observed code works exactly once.
+///
+/// Coordinator wiring: hold one guard in app state and, at every TOTP
+/// check (login, confirm, password change, disable), require
+/// `verify_counter(...)` to return a counter this guard accepts.
+/// Persisting the counter in the users table is stronger (survives
+/// restart); this guard is the no-schema-change floor and still
+/// closes the ~90 s replay window within a process lifetime.
+#[derive(Debug, Default)]
+pub struct ReplayGuard {
+    last_accepted: Mutex<HashMap<String, u64>>,
+}
+
+impl ReplayGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `counter` for `key`; returns `true` iff it is strictly
+    /// newer than every previously accepted counter for that key.
+    pub fn check_and_record(&self, key: &str, counter: u64) -> bool {
+        let mut last = self.last_accepted.lock().expect("replay guard poisoned");
+        match last.get(key) {
+            Some(&previous) if counter <= previous => false,
+            _ => {
+                last.insert(key.to_string(), counter);
+                true
+            }
+        }
+    }
 }
 
 /// Verify `code` against the current system time.
@@ -222,6 +289,43 @@ mod tests {
         assert_eq!(base32_decode("MZXW6===").unwrap(), b"foo");
         assert!(base32_decode("M").is_none());
         assert!(base32_decode("MZX").is_none());
+    }
+
+    #[test]
+    fn verify_rejects_short_or_empty_secret_even_with_matching_code() {
+        // Codes computed against an empty/short secret are public
+        // knowledge; they must never verify.
+        for secret_bytes in [&b""[..], b"short", &[7u8; 19], &[7u8; 21]] {
+            let secret_b32 = base32_encode(secret_bytes);
+            let code = hotp(secret_bytes, counter_for(1_700_000_000));
+            assert!(!verify(&secret_b32, &code, 1_700_000_000));
+            assert_eq!(code_at(&secret_b32, 1_700_000_000), None);
+        }
+        assert!(!verify("", &hotp(b"", 0), 0));
+    }
+
+    #[test]
+    fn verify_counter_reports_step_and_replay_guard_burns_codes() {
+        let t = 1_700_000_000;
+        let code = code_at(RFC_SECRET_B32, t).unwrap();
+        let counter = verify_counter(RFC_SECRET_B32, &code, t).unwrap();
+        assert_eq!(counter, counter_for(t));
+        // Same code presented in the next step still maps to the
+        // original counter, so the guard rejects the replay.
+        assert_eq!(
+            verify_counter(RFC_SECRET_B32, &code, t + PERIOD_SECS),
+            Some(counter)
+        );
+        let guard = ReplayGuard::new();
+        assert!(guard.check_and_record("alice", counter));
+        assert!(!guard.check_and_record("alice", counter));
+        assert!(!guard.check_and_record("alice", counter - 1));
+        assert!(guard.check_and_record("alice", counter + 1));
+        // Other users are independent.
+        assert!(guard.check_and_record("bob", counter));
+        // No previous step exists at time 0.
+        let wrapped = hotp(&base32_decode(RFC_SECRET_B32).unwrap(), u64::MAX);
+        assert!(!verify(RFC_SECRET_B32, &wrapped, 0));
     }
 
     #[test]

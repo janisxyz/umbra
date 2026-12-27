@@ -77,8 +77,11 @@ encrypted chunks either on local disk or in any S3-compatible bucket.
 server/                  Rust crate — the umbra-server binary (Axum + rusqlite)
 web/                     Vite + React + TypeScript frontend (builds to web/dist)
 Dockerfile               Multi-stage image: web build → server build → slim runtime
-docker-compose.yml       One-service deployment (+ optional Caddy TLS profile)
+docker-compose.yml       Fail-closed profiles: `local` (loopback) / `tls` (Caddy)
+Caddyfile                Production TLS termination (edit the domain first)
+scripts/verify-bundle.mjs  Out-of-band check of a deployed bundle vs. its release
 docs/THREAT_MODEL.md     Assets, adversaries, mitigations, residual risks
+docs/SUPPLY_CHAIN.md     Pinning, audits, SBOM, verifiable releases
 SECURITY.md              Security model and vulnerability reporting
 ```
 
@@ -135,51 +138,66 @@ passwords, use a long passphrase.
 
 Requirements: Docker with the Compose plugin.
 
+Compose has two explicit profiles and **plain `docker compose up`
+starts nothing** — deliberately fail-closed, so a production host can
+never silently come up in the insecure local configuration. You must
+choose:
+
+**Local / single-machine only** (plain HTTP, loopback only):
+
 ```sh
 git clone <repository-url> umbra
 cd umbra
-docker compose up -d --build
+docker compose --profile local up -d --build
 ```
 
-Then open <http://localhost:8080>, register the first account, and —
-once your accounts exist — consider closing registration (below).
+Then open <http://127.0.0.1:8080>, register the first account, and —
+once your accounts exist — consider closing registration (below). This
+profile publishes only `127.0.0.1:8080`, runs with
+`UMBRA_ENV=development`, and session cookies are **not** `Secure`. Do
+not widen the port mapping or expose it to a network: the auth verifier
+and session cookie assume transport encryption, and plain HTTP beyond
+loopback hands both — and the client JavaScript itself — to any network
+attacker (see [SECURITY.md](SECURITY.md#mitm-what-is-prevented-detected-and-still-possible)).
 
-Data lives in the named volume `umbra-data` (mounted at `/data` in the
-container): the SQLite database and, for local storage, the encrypted
-chunks. The container runs as a non-root user, drops all capabilities,
-and has a healthcheck against `GET /api/health`.
+**Production** (Caddy terminates TLS; the app publishes no port):
 
-**Before exposing it to a network, put TLS in front of it.** Umbra's
-auth verifier and session cookie assume transport encryption. Either use
-your existing reverse proxy, or the bundled Caddy profile:
-
-1. Create a `Caddyfile` next to `docker-compose.yml`:
-
-   ```
-   files.example.com {
-       reverse_proxy umbra:8080
-   }
-   ```
-
-2. In `docker-compose.yml`, set `UMBRA_COOKIE_SECURE: "1"` on the
-   `umbra` service and remove its `ports:` mapping so it is only
-   reachable through Caddy.
-3. Start with the TLS profile:
+1. Edit the committed `Caddyfile`: replace `files.example.com` with your
+   real domain. It must resolve to this host and ports 80/443 must reach
+   it. The placeholder cannot obtain a certificate, so an unedited file
+   fails closed instead of serving something insecure.
+2. Start the TLS profile:
 
    ```sh
    docker compose --profile tls up -d --build
    ```
 
-   Caddy obtains and renews a Let's Encrypt certificate automatically
-   (ports 80/443 must reach the host, and `files.example.com` must
-   resolve to it).
+   Caddy obtains and renews a Let's Encrypt certificate automatically,
+   serves TLS 1.2+ only, and is the **only** published service. The app
+   container publishes no port at all — it is reachable only through
+   Caddy on the Compose network, so plaintext access cannot bypass
+   TLS/HSTS — and runs with the production trio
+   `UMBRA_ENV=production`, `UMBRA_COOKIE_SECURE=1`,
+   `UMBRA_BEHIND_TLS_PROXY=1` (below). No manual env/port edits are
+   needed or wanted.
+
+Enabling both profiles at once errors out (the two app services share
+one container name) rather than double-running against the same volume.
+
+Data lives in the named volume `umbra-data` (mounted at `/data` in the
+container): the SQLite database and, for local storage, the encrypted
+chunks. Containers run with read-only root filesystems, dropped
+capabilities, and healthchecks; the app runs as a non-root user.
 
 > `UMBRA_COOKIE_SECURE=1` marks the session cookie `Secure`, so browsers
 > only send it over HTTPS. That is what you want behind TLS — but it also
 > means login will not stick over plain `http://` (other than
 > `localhost`, which browsers treat as trustworthy). If you log in and
 > are immediately logged out again, this flag and your URL scheme
-> disagree.
+> disagree. On its own it is **not** a production deployment: production
+> also requires `UMBRA_ENV=production` and `UMBRA_BEHIND_TLS_PROXY=1`,
+> and the server refuses to start in production without all three
+> agreeing (next sections).
 
 ### Option B: bare binary
 
@@ -211,8 +229,17 @@ cd /opt/umbra
 UMBRA_BIND=127.0.0.1:8080 ./umbra-server
 ```
 
-Put your reverse proxy (Caddy, nginx, …) in front for TLS and set
-`UMBRA_COOKIE_SECURE=1`. A minimal systemd unit:
+That bare invocation is a loopback development run. For production, put
+your reverse proxy (Caddy, nginx, …) in front for TLS — it must be the
+only route to the origin, and must strip/overwrite `X-Forwarded-Proto`
+(and `Forwarded`) rather than passing through client-supplied values —
+bind the server to loopback (or firewall its port to the proxy), and
+set **all three** production variables. The server is fail-closed here:
+`UMBRA_ENV=production` refuses to start unless
+`UMBRA_COOKIE_SECURE=1` **and** `UMBRA_BEHIND_TLS_PROXY=1` are also set,
+and `UMBRA_BEHIND_TLS_PROXY=1` without `UMBRA_COOKIE_SECURE=1` is
+refused in every mode. There is no native TLS listener; the proxy
+declaration is how the server knows TLS exists. A minimal systemd unit:
 
 ```ini
 [Unit]
@@ -224,7 +251,9 @@ WorkingDirectory=/opt/umbra
 ExecStart=/opt/umbra/umbra-server
 Environment=UMBRA_BIND=127.0.0.1:8080
 Environment=UMBRA_DATA_DIR=/var/lib/umbra
+Environment=UMBRA_ENV=production
 Environment=UMBRA_COOKIE_SECURE=1
+Environment=UMBRA_BEHIND_TLS_PROXY=1
 User=umbra
 Restart=on-failure
 NoNewPrivileges=true
@@ -249,11 +278,13 @@ All configuration is via environment variables; there is no config file.
 | `UMBRA_WEB_DIR` | `web/dist` | Built frontend directory, relative to the working directory, then the executable directory. |
 | `UMBRA_QUOTA_BYTES` | `10737418240` (10 GiB) | Per-user storage quota in bytes (ciphertext). Applies to every account. |
 | `UMBRA_ALLOW_REGISTER` | `1` | Set to `0` to disable public registration once your accounts exist. |
-| `UMBRA_COOKIE_SECURE` | `0` | Set to `1` behind TLS so the session cookie is `Secure`. `0` exists for localhost development; the server warns loudly when it is off. |
+| `UMBRA_ENV` | `development` | `production` or `development` only; anything else is a startup error. Production is fail-closed: it refuses to start without both variables below. |
+| `UMBRA_COOKIE_SECURE` | `0` | `1` marks session/CSRF cookies `Secure` (HTTPS only). Required in production; `0` exists for loopback development and the server warns loudly when it is off. Alone it does not enable HSTS or production checks. |
+| `UMBRA_BEHIND_TLS_PROXY` | `0` | `1` declares that a TLS-terminating reverse proxy fronts this process, is the only route to it, and overwrites forwarding headers. Required in production; refused without `UMBRA_COOKIE_SECURE=1`. Only under this declaration (in production) are HSTS / CSP `upgrade-insecure-requests` emitted and forwarded-proto headers consulted — a forwarded non-HTTPS scheme is then refused with `426`. Never set it if the origin is directly reachable: anyone could spoof `X-Forwarded-Proto: https`. |
 | `UMBRA_STORAGE` | `local` | Chunk storage backend: `local` (under `UMBRA_DATA_DIR`) or `s3`. |
 | `UMBRA_S3_BUCKET` | — | Bucket name. Required when `UMBRA_STORAGE=s3`. |
 | `UMBRA_S3_REGION` | — | Bucket region. Required when `UMBRA_STORAGE=s3`. |
-| `UMBRA_S3_ENDPOINT` | — | Custom endpoint for S3-compatible providers (MinIO, Backblaze B2, Cloudflare R2, …). Omit for AWS S3. |
+| `UMBRA_S3_ENDPOINT` | — | Custom endpoint for S3-compatible providers (MinIO, Backblaze B2, Cloudflare R2, …). Omit for AWS S3. Must be `https://`; plain `http://` is refused (loopback endpoints only outside production). |
 | `UMBRA_S3_ACCESS_KEY` | — | Access key id for the bucket; set together with the secret key, or omit both to use ambient credentials (e.g. an instance role). Scope it to this bucket only. |
 | `UMBRA_S3_SECRET_KEY` | — | Secret access key, paired with the access key. Inject via your secret manager or an env file with tight permissions; never commit it. |
 
@@ -280,9 +311,74 @@ to back up (below).
 2. Enable TOTP in settings.
 3. Set `UMBRA_ALLOW_REGISTER=0` and restart, unless you intend to run a
    public instance.
-4. Confirm TLS is in front and `UMBRA_COOKIE_SECURE=1` before using it
-   from anywhere but localhost.
-5. Set up backups (next section) and test a restore before you need it.
+4. Confirm you are on the production shape before using it from anywhere
+   but localhost: TLS in front (Compose `--profile tls`, or your own
+   proxy as the only route to a loopback-bound origin) **and**
+   `UMBRA_ENV=production` + `UMBRA_COOKIE_SECURE=1` +
+   `UMBRA_BEHIND_TLS_PROXY=1`. `UMBRA_COOKIE_SECURE=1` alone is not
+   production.
+5. Verify the deployed bundle against the release fingerprint (next
+   section) before entering a password you care about.
+6. Set up backups (below) and test a restore before you need it.
+
+## Verifying the deployed bundle
+
+Umbra's encryption runs in JavaScript the server delivers, so "is the
+served bundle the release I think it is?" is a real question, not
+ceremony. The build pins every JS/CSS asset (including `theme-init.js`)
+with a SHA-384 Subresource Integrity hash in `index.html`, emits
+`web/dist/integrity.json`, and the server exposes the same per-file
+hashes at `GET /.well-known/umbra-integrity.json`. SRI makes the
+*browser* refuse an asset that was tampered with independently of
+`index.html`; it cannot authenticate `index.html` itself, because the
+hashes live in it. That last step needs an out-of-band anchor: the
+**bundle fingerprint published with the release** (GitHub release
+notes), checked with the bundled script from a checkout you trust:
+
+```sh
+# 1. Get the fingerprint from the release notes for the exact version
+#    deployed — NOT from the server being checked. A fingerprint fetched
+#    from the deployment proves only self-consistency.
+# 2. Run the verifier (Node 22+; TLS verification is always on, there is
+#    no --insecure; plain http:// is refused except on loopback):
+node scripts/verify-bundle.mjs https://files.example.com \
+    --fingerprint sha384-<from the release notes> --strict-headers
+# Exit 0 + "OK: deployed bundle matches…" = the index page and every
+# script/style asset it references hash to the release fingerprint.
+# Exit 1 = mismatch: do not enter your password; investigate first.
+# Exit 2 = the check itself could not run (network, bad arguments…).
+```
+
+Weaker variants, for completeness: with no `--fingerprint` the script
+compares against the deployment's own served `integrity.json`, and
+`--integrity <file-or-url>` compares against a manifest you supply
+(use a local file obtained with the release, not a URL on the server
+being checked, for this to mean anything). Both detect a corrupted or
+partially-tampered deploy; neither detects a server/MITM that rewrites
+the bundle and its manifest consistently. Only the release fingerprint
+(or a release `integrity.json` obtained out-of-band) does that — and
+only at the moment you run it, from the network position you run it
+from. It does not prove the server will serve the same bytes to your
+browser tomorrow, or to anyone else. See
+[SECURITY.md](SECURITY.md#verifying-a-deployment-before-you-trust-it)
+for the full procedure and limits.
+
+**Publishing a fingerprint (maintainers / self-builders).** For every
+release, publish in the release notes — i.e. somewhere a user can read
+without trusting the deployment — the bundle fingerprint and that
+build's `integrity.json`, alongside artifact checksums/SBOMs
+([docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md)). Produce the fingerprint
+from a build you trust, never by blessing an unknown deployment:
+
+```sh
+# Against a trusted local build of the release tag:
+docker compose --profile local up -d --build   # or serve web/dist locally
+node scripts/verify-bundle.mjs http://127.0.0.1:8080 --print
+# → "bundle fingerprint: sha384-…"  (publish this exact string)
+```
+
+A fingerprint nobody publishes verifies nothing; a fingerprint
+published only on the deployment itself is decoration.
 
 ## Backups
 
@@ -302,10 +398,12 @@ A simple, consistent local backup (briefly stopping writes is the
 simplest way to get a matching pair):
 
 ```sh
-docker compose stop umbra
+# Stop the profile you actually run (plain `docker compose` has no
+# services; the production app service is `umbra-prod`):
+docker compose --profile tls stop umbra-prod   # or: --profile local stop umbra
 docker run --rm -v umbra-data:/data -v "$PWD":/backup alpine \
     tar czf /backup/umbra-backup-$(date +%F).tar.gz -C /data .
-docker compose start umbra
+docker compose --profile tls start umbra-prod  # or: --profile local start umbra
 ```
 
 Notes:
@@ -332,12 +430,18 @@ contents, for S3) with the backup, start Umbra, log in.
 
 - **No password recovery.** Password + recovery key both lost = data
   lost. This is the design, not a bug.
-- **The server serves the client.** A malicious or compromised server can
+- **The server serves the client.** A malicious or compromised server —
+  or a network attacker with a valid certificate for the domain — can
   ship backdoored JavaScript that captures your password or keys at next
   login. Zero-knowledge protects data at rest from a passive server; it
   cannot protect you from an actively malicious one serving the app.
-  Self-hosting code you have reviewed is the mitigation. See the
-  [threat model](docs/THREAT_MODEL.md).
+  SRI pins assets to `index.html`, and `scripts/verify-bundle.mjs`
+  against a release fingerprint published out-of-band detects a bundle
+  that is not the release (above) — but neither turns web delivery into
+  a verified standalone client, and an attacker who controls the server
+  can serve the genuine bundle to your check and a backdoored one to
+  your browser. Self-hosting code you have reviewed is the structural
+  mitigation. See the [threat model](docs/THREAT_MODEL.md).
 - **Auth is a verifier, not SRP/OPAQUE.** Your password never leaves the
   browser, but the derived verifier sent at login is password-equivalent
   *for logging in* (not for decryption) if captured. TLS and rate

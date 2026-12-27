@@ -22,7 +22,22 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Config::from_env().context("reading configuration")?;
+    // Fail closed: production without Secure cookies + a declared
+    // TLS-terminating proxy never reaches the listener (also enforced
+    // inside `from_env`; repeated here so the refusal is unmissable).
+    config.validate().context("transport configuration")?;
     config.ensure_dirs().context("creating data directories")?;
+    if config.production {
+        tracing::info!(
+            "production mode: TLS terminated by declared reverse proxy (UMBRA_BEHIND_TLS_PROXY=1), Secure cookies on, HSTS enabled"
+        );
+        if !config.bind.ip().is_loopback() {
+            tracing::warn!(
+                bind = %config.bind,
+                "production origin binds a non-loopback address: ensure the port is firewalled so only the TLS proxy can reach it, otherwise X-Forwarded-Proto can be spoofed directly"
+            );
+        }
+    }
     if !config.cookie_secure && !config.bind.ip().is_loopback() {
         tracing::warn!(
             bind = %config.bind,

@@ -70,17 +70,34 @@ who only inspects what is stored.
 captures the password, master key, or plaintext at the next login or
 upload. This is the fundamental limit of browser-delivered
 zero-knowledge software: the party you are hiding data from also
-supplies the code that does the hiding. They can also refuse service,
-delete ciphertext, serve stale/rolled-back ciphertext (clients detect
-tampering via AES-GCM, but a rollback to an older *valid* ciphertext
-state is not detectable by cryptography alone), and perform traffic
-analysis (sizes, timing, IPs, node counts/kinds).
+supplies the code that does the hiding. SRI does not change this: the
+SHA-384 hashes are anchored in `index.html`, so a server that rewrites
+the shell rewrites the hashes and serves a consistently backdoored
+bundle. They can also refuse service, delete ciphertext, serve
+stale/rolled-back ciphertext (clients detect tampering via AES-GCM,
+but a rollback to an older *valid* ciphertext state is not detectable
+by cryptography alone; the client's `localStorage` rollback watermarks
+refuse a listing that regresses below what that browser has seen —
+best-effort detection that catches honest restores and naive replay,
+reset by clearing site data or a fresh browser, and evadable by lying
+`updatedAt` forward, since there is no server-signed version counter),
+and perform traffic analysis (sizes, timing, IPs, node counts/kinds).
+What they cannot do merely by tampering with API responses is weaken
+the client's pinned crypto parameters (KDF iterations/hash, key/salt/
+wrap shapes are client constants; server-supplied weaker values are
+rejected) — that protection evaporates if they replace the JavaScript
+itself, which is precisely the capability above.
 
 *Mitigations:* self-hosting code you have reviewed; pinning versions
-and treating client changes as security events; TLS so a network
-attacker cannot impersonate the server to inject code; strict CSP so
-*third parties* cannot inject code (it does not constrain the server
-itself); backups under user control against deletion.
+and treating client changes as security events; out-of-band bundle
+verification (`scripts/verify-bundle.mjs` against the fingerprint
+published with the GitHub release — detection at check time, from the
+checker's network position; a selective server can serve the genuine
+bundle to the checker and a backdoored one to a victim, so this is a
+tripwire, not a proof); TLS so a network attacker without a valid
+certificate cannot impersonate the server to inject code; strict CSP
+so *third parties* cannot inject code (it does not constrain the
+server itself); backups under user control against deletion.
 
 *Residual risk:* **high and inherent** for users of someone else's
 instance. Umbra's zero-knowledge guarantee is "the operator cannot read
@@ -135,12 +152,21 @@ act with the user's session. Zero-knowledge offers no defence once
 attacker code runs where decryption happens. `HttpOnly` cookies stop
 token *theft* but not session *use* from within the page.
 
-*Mitigations:* strict CSP (`script-src 'self'`, no `unsafe-inline` or
-`unsafe-eval` for scripts, `object-src 'none'`, `base-uri 'none'`,
-`frame-ancestors 'none'`); no third-party scripts, fonts, analytics, or
-CDN assets — everything is same-origin from the reviewed bundle;
-`Referrer-Policy: no-referrer`; `Cross-Origin-Opener-Policy:
-same-origin`; framework-level output escaping (React) and no
+*Mitigations:* strict CSP (`script-src 'self'`, `script-src-attr
+'none'` — no inline scripts, event handlers or `unsafe-eval`;
+`style-src`/`style-src-elem 'self'` with the one residual exception
+`style-src-attr 'unsafe-inline'` for React inline `style` attributes,
+which permits attribute-level restyling/UI redress if an injection can
+set attributes but not script execution; `object-src 'none'`,
+`base-uri 'none'`, `frame-ancestors 'none'`, `worker-src 'none'`,
+`connect-src 'self'`, plus `upgrade-insecure-requests` in production);
+no third-party scripts, fonts, analytics, or CDN assets — everything is
+same-origin from the reviewed bundle, the build fails on an external
+script/style reference, and SRI pins each asset to the shell;
+`Referrer-Policy: no-referrer`; COOP `same-origin`, COEP
+`require-corp`, CORP `same-origin`, and a `Permissions-Policy` denying
+unused powerful features; `no-store` on API/HTML so a stale shell is
+not served from cache; framework-level output escaping (React) and no
 `dangerouslySetInnerHTML` on user-controlled data; filenames and
 metadata are decrypted client-side and must always be treated as
 attacker-controlled strings when rendered (a file named with markup is
@@ -180,28 +206,125 @@ file someone already downloaded.
 ### 5. Network attacker (MITM)
 
 *Capabilities:* observes or modifies traffic between browser and
-server (hostile Wi-Fi, compromised router/ISP, DNS hijack), without a
-valid certificate for the domain.
+server (hostile Wi-Fi, compromised router/ISP, DNS hijack). Two cases
+must be distinguished: **without** a valid certificate for the domain,
+and **with** one (compromised/coerced CA, mis-issuance, locally
+installed root, DNS+ACME hijack). The second case collapses into
+adversary 1 for code delivery; no header or in-page check distinguishes
+it, because the impersonated origin asserts those headers itself.
 
-*With TLS correctly deployed:* sees connection metadata (destination,
-timing, approximate sizes) only. Cannot read the verifier, cookies, or
-ciphertext; cannot inject client code; certificate validation is the
-browser's job.
+**Prevented** (production deployment: TLS proxy as the only route,
+`UMBRA_ENV=production` + `UMBRA_COOKIE_SECURE=1` +
+`UMBRA_BEHIND_TLS_PROXY=1`, valid certificate):
 
-*Without TLS (plain HTTP beyond localhost):* full compromise — verifier
-capture (login-equivalent), session cookie theft, and trivial client
-code injection, which escalates to password/key capture. This is why
-Umbra binds to localhost by default, warns when
-`UMBRA_COOKIE_SECURE=0`, and documents a TLS reverse proxy as a
-requirement, not an option.
+- *Passive sniffing* of verifier, cookies, ciphertext, metadata
+  content — TLS confidentiality. Destination, timing and approximate
+  sizes remain visible.
+- *Cookie theft / downgrade over plain HTTP* — `Secure` cookies are
+  not sent over `http://`; app-emitted HSTS
+  (`max-age=63072000; includeSubDomains; preload`, production-only,
+  never inferred from `UMBRA_COOKIE_SECURE` alone; the bundled Caddy
+  also sets HSTS at the edge) pins returning browsers to HTTPS; a
+  forwarded non-HTTPS scheme reaching the app is refused (`426`); the
+  production app publishes no plaintext port to bypass the proxy.
+  Forwarded headers are trusted only under the operator's proxy
+  declaration and only to refuse plaintext — if the origin is directly
+  reachable, that declaration is spoofable and this bullet is void.
+- *Asset-only tampering* — SRI SHA-384 hashes in `index.html` make the
+  browser refuse a JS/CSS asset (including `theme-init.js`) altered
+  independently of the shell.
+- *Crypto downgrade via tampered API responses* — KDF/cipher
+  parameters and exact salt/wrap shapes are pinned client constants;
+  server-supplied weaker values are rejected before derivation.
+  Stored Argon2id parameters and TOTP secret length are pinned
+  server-side; TOTP codes are required on sensitive flows and
+  single-use, and sessions rotate on privilege changes.
+- *Enumeration and referrer leakage oracles* — deterministic fake
+  salts + dummy Argon2 work for unknown users; share keys in the URL
+  fragment with `Referrer-Policy: no-referrer`. Specific oracles
+  removed, not anonymity provided.
 
-*Mitigations:* TLS via reverse proxy (Caddy profile in Compose);
-`Secure` session cookie behind TLS; `HttpOnly` + `SameSite=Lax`
-cookies; CSRF header requirement on mutations; HSTS is the proxy's
-responsibility — enable it there.
+**Detected** (someone must run the check and act on it):
 
-*Residual risk:* traffic analysis; user clicking through certificate
-warnings; TLS misconfiguration by the operator.
+- *Substituted/backdoored bundle* — `scripts/verify-bundle.mjs`
+  against the bundle fingerprint published with the GitHub release
+  detects a served `index.html` + assets that are not that release.
+  Only with the fingerprint obtained out-of-band (comparing against
+  the deployment's own `integrity.json` or
+  `/.well-known/umbra-integrity.json` proves self-consistency only —
+  whoever rewrites the bundle rewrites the manifest), only from the
+  network position checked, and only at check time. A selective
+  attacker serves genuine bytes to the checker and backdoored bytes to
+  the victim.
+- *Rollback to older valid state* — client `localStorage` watermarks
+  refuse listings regressing below what that browser has seen.
+  Best-effort: reset by clearing site data / fresh browser / private
+  mode, evadable by a server lying `updatedAt` forward, no
+  server-signed counter. Catches honest restores and naive replay.
+- *Tampered ciphertext/metadata* — AES-GCM/AES-KW authentication
+  failure on the client.
+
+**Still possible, and why:**
+
+- *MITM with a valid certificate, compromised server, or compromised
+  CA/operator* serves backdoored `index.html` + JS consistently. SRI
+  anchors in `index.html`; rewriting the shell rewrites the hashes.
+  This is inherent to web-delivered zero-knowledge: the server supplies
+  the code that handles the password on every load. Out-of-band bundle
+  verification (above) is detection with a window, not prevention.
+- *First-visit TOFU:* HSTS protects only browsers that have already
+  visited over trusted HTTPS, unless the domain is actually submitted
+  to and accepted on the preload list — a preload-*ready* header does
+  not preload anything. Bundle verification likewise only helps if run
+  before the first password entry.
+- *Verifier capture is login-equivalent, not decryption-equivalent:*
+  a captured verifier (compromised client, backdoored bundle, TLS
+  failure) logs in subject to TOTP and can delete/exhaust quota, but
+  cannot derive the master key. Not using SRP/OPAQUE is why capture
+  matters; TLS/`Secure` cookies/rate limits shrink the surface.
+- *Metadata leakage:* destination, timing, sizes to the network;
+  usernames, node counts/kinds, ciphertext sizes, timestamps, share
+  existence and access patterns to the server. No padding, no IP
+  hiding.
+- *Availability:* dropping/delaying/refusing traffic or data is always
+  available to a MITM/operator; integrity detection does not compel
+  delivery.
+
+*Without TLS (plain HTTP beyond loopback):* full compromise — verifier
+capture, session cookie theft, and trivial client code injection
+escalating to password/key capture. This is why the server binds
+loopback by default, plain `docker compose up` starts nothing,
+`--profile local` is loopback-only development, production refuses to
+start without the full production trio (`UMBRA_COOKIE_SECURE=1` alone
+is not production), and an S3 endpoint over plain `http://` is refused
+outside loopback development. None of the prevented/detected claims
+above survive a plain-HTTP deployment.
+
+*User verification procedure* (full version in
+[SECURITY.md](../SECURITY.md#verifying-a-deployment-before-you-trust-it)):
+(1) copy the bundle fingerprint from the GitHub release notes for the
+exact version — never from the instance being checked; if none is
+published, there is nothing trustworthy to compare against;
+(2) get `scripts/verify-bundle.mjs` from a trusted checkout at that
+tag (Node 22+), not from the instance; (3) run
+`node scripts/verify-bundle.mjs https://files.example.com --fingerprint sha384-<release> --strict-headers`
+(TLS verification always on, no `--insecure`, plain HTTP refused
+off-loopback); (4) exit `0`/`OK` = served bundle matches the release
+here and now, exit `1` = mismatch — do not enter your password,
+exit `2` = unknown, not safe; (5) only then log in over HTTPS with no
+certificate warning; (6) re-verify after upgrades and periodically —
+a pass is point-in-time, not a standing guarantee. Operators must
+publish the fingerprint + `integrity.json` with every release from a
+trusted build (`--print` against their own build, never to bless an
+unknown deployment); an unpublished or self-published fingerprint
+verifies nothing.
+
+*Residual risk:* valid-certificate MITM / compromised server (high,
+inherent — adversary 1); first-visit TOFU; traffic analysis; user
+clicking through certificate warnings; operator TLS misconfiguration
+(directly reachable origin, unedited placeholder domain fails closed,
+but a proxy that passes through client forwarding headers voids the
+`426`/scheme logic).
 
 ### 6. Malicious user (authenticated or anonymous)
 
@@ -247,7 +370,9 @@ registration reduces this adversary to "people you gave accounts to".
   Locking the session and closing the tab shrink exposure.
 - **Storage provider (S3):** sees ciphertext objects, sizes, timing.
   Cannot decrypt; can delete/withhold (backups/versioning mitigate);
-  tampering is detected by AES-GCM on download.
+  tampering is detected by AES-GCM on download. The endpoint must be
+  `https://` (plain HTTP refused outside loopback development), so
+  bucket credentials/ciphertext are not sent to it in the clear.
 - **Physical access to the server host:** equivalent to database +
   storage leak, plus the ability to modify served code going forward
   (escalates to adversary 1). Disk encryption protects powered-off
@@ -266,11 +391,12 @@ registration reduces this adversary to "people you gave accounts to".
 
 | Risk | Severity | Primary defence |
 |---|---|---|
-| Malicious server injects client code | High, inherent to web delivery | Self-host reviewed code; pin versions |
+| Malicious server / valid-cert MITM injects client code | High, inherent to web delivery | Self-host reviewed code; pin versions; verify bundle vs. release fingerprint out-of-band (detection, point-in-time) |
 | Weak password + database leak | High, password-dependent | Long passphrase; 600k-iteration PBKDF2; Argon2id verifier hash |
-| XSS in client | High if a bug exists | Strict CSP, no third-party code, escape decrypted metadata |
+| XSS in client | High if a bug exists | Strict CSP (residual `style-src-attr 'unsafe-inline'`), SRI, no third-party code, escape decrypted metadata |
 | Share link forwarded/leaked | Medium, per-file | Expiry, share password, delete share |
-| Plain-HTTP deployment | High, operator error | TLS proxy, `UMBRA_COOKIE_SECURE=1`, localhost default bind |
+| Plain-HTTP deployment | High, operator error | Fail-closed production trio + TLS proxy as only route; Compose starts nothing by default; loopback-only local profile |
+| Rollback to older valid state | Medium; detected best-effort | Client watermarks (resettable, server-asserted timestamps); backups |
 | Metadata/traffic analysis | Low–medium, inherent | None beyond TLS; sizes/timing/counts visible to server |
 | Operator deletes/withholds data | Medium | Independent encrypted backups, tested restores |
 | Public-instance abuse | Medium, operational | Close registration, quotas, rate limits |

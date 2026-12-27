@@ -9,11 +9,16 @@
 //!
 //! Client IP comes from `ConnectInfo` only. `X-Forwarded-For` is never
 //! trusted: without a known proxy in front, that header is
-//! attacker-controlled and would void every IP rate limit.
+//! attacker-controlled and would void every IP rate limit. The same
+//! applies to `X-Forwarded-Proto` / `Forwarded`: they are consulted
+//! only when the operator has declared a TLS-terminating proxy
+//! (`UMBRA_BEHIND_TLS_PROXY=1`, see `config`), and then only to refuse
+//! plaintext in production — never to grant anything.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Extension, FromRequest, Path, Request, State};
@@ -27,18 +32,21 @@ use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256, Sha384};
 use tower_http::services::ServeDir;
 
 use crate::audit::{actions, audit_tx, audit_with_ip, list_audit};
 use crate::auth::{
     check_csrf, clear_cookies, create_session, csrf_cookie, delete_session_by_token, fake_salts,
     generate_csrf_token, generate_session_token, generate_token, hash_session_token,
-    hash_verifier, list_sessions, parse_cookie, revoke_session, session_cookie, validate_b64,
+    hash_verifier, list_sessions, parse_cookie, revoke_session, rotate_session, session_cookie,
+    validate_b64,
     validate_username, verify_verifier, verify_verifier_dummy, AuthUser, CreatedSession,
     CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, SESSION_TTL_SECS,
 };
-use crate::db::{new_id, now_unix, rfc3339, used_bytes, user_by_id, user_by_username, User};
+use crate::db::{
+    claim_totp_counter, new_id, now_unix, rfc3339, used_bytes, user_by_id, user_by_username, User,
+};
 use crate::error::{ApiError, ApiResult};
 use crate::files::NodeOut;
 use crate::totp;
@@ -50,12 +58,47 @@ const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
 /// Reset tokens live 15 minutes and are single-use.
 const RESET_TOKEN_TTL_SECS: i64 = 15 * 60;
 
-const CSP: &str = "default-src 'self'; script-src 'self'; \
-    style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
-    connect-src 'self'; object-src 'none'; base-uri 'none'; \
-    frame-ancestors 'none'; form-action 'self'; worker-src 'none'; \
-    frame-src 'none'; media-src 'self' blob:; font-src 'self'; \
-    manifest-src 'self'";
+/// Strict CSP. Notes on the non-obvious directives:
+///
+/// * `style-src 'self'` with `style-src-attr 'unsafe-inline'`: the SPA
+///   uses React `style={{...}}` props pervasively (verified across
+///   `web/src`), which render as inline `style` attributes. Scoping the
+///   exception to attributes keeps `<style>` elements and external
+///   stylesheets same-origin-only, instead of the previous blanket
+///   `style-src 'unsafe-inline'`. Removing even this requires a web
+///   refactor of every inline style (slice B territory).
+/// * `script-src 'self'` + `script-src-attr 'none'`: no inline scripts
+///   or event-handler attributes; `theme-init.js` is an external file.
+/// * `worker-src 'none'`: the SPA creates no Workers/service workers
+///   (verified); blob workers are not needed. Revisit if that changes.
+/// * `img-src`/`media-src` allow `blob:`/`data:` for decrypted previews;
+///   downloads use same-origin blob anchors, which COEP `require-corp`
+///   (below) does not block: blob URLs minted by this origin are
+///   same-origin, and CSP already forbids every cross-origin subresource,
+///   so `require-corp` + CORP `same-origin` costs nothing here.
+const CSP: &str = "default-src 'self'; script-src 'self'; script-src-attr 'none'; \
+    style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; \
+    img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; \
+    object-src 'none'; base-uri 'none'; frame-ancestors 'none'; \
+    form-action 'self'; worker-src 'none'; frame-src 'none'; \
+    media-src 'self' blob:; manifest-src 'self'";
+/// Production CSP: additionally upgrade any stray subresource URL to
+/// HTTPS. Only emitted when TLS is declared (production + proxy flag);
+/// over plaintext local HTTP it would break the dev server.
+const CSP_PRODUCTION: &str = "default-src 'self'; script-src 'self'; script-src-attr 'none'; \
+    style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; \
+    img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; \
+    object-src 'none'; base-uri 'none'; frame-ancestors 'none'; \
+    form-action 'self'; worker-src 'none'; frame-src 'none'; \
+    media-src 'self' blob:; manifest-src 'self'; upgrade-insecure-requests";
+/// Deny every powerful feature the app does not use. Clipboard write and
+/// fullscreen are deliberately left at their same-origin defaults (copy
+/// buttons / media preview); everything else is off.
+const PERMISSIONS_POLICY: &str = "accelerometer=(), autoplay=(), bluetooth=(), \
+    browsing-topics=(), camera=(), display-capture=(), encrypted-media=(), \
+    geolocation=(), gyroscope=(), hid=(), idle-detection=(), magnetometer=(), \
+    microphone=(), midi=(), payment=(), picture-in-picture=(), \
+    screen-wake-lock=(), serial=(), usb=(), xr-spatial-tracking=()";
 
 /// Client IP as seen by the TCP peer (`ConnectInfo`), inserted by the
 /// middleware. `"unknown"` when the router is driven without a socket
@@ -202,6 +245,92 @@ async fn verify_dummy_async(verifier: String) {
 }
 
 // ---------------------------------------------------------------------------
+// TOTP requirement + replay resistance
+// ---------------------------------------------------------------------------
+
+/// Per-account TOTP attempt budget, in addition to per-IP limits and the
+/// per-endpoint per-user limits: guessing codes against one account is
+/// capped no matter how many IPs the guesses come from. (Tradeoff: an
+/// attacker who knows a username can burn the budget and briefly lock
+/// the owner out of TOTP-gated actions; the 60 s window bounds that.)
+fn check_totp_rate(state: &AppState, user_id: &str) -> ApiResult<()> {
+    state.auth_limiter.check(&format!("totp-account:{user_id}"))
+}
+
+/// Resolve a presented TOTP code to its time-step counter. A missing or
+/// empty code is `TotpRequired`, a wrong/malformed one (or an enabled
+/// factor with no stored secret) is `TotpInvalid`. Does NOT claim the
+/// counter — see [`claim_totp`]; splitting the two lets handlers finish
+/// other validation before burning the code.
+fn totp_counter(account: &User, code: Option<&str>) -> ApiResult<u64> {
+    let code = code.map(str::trim).filter(|c| !c.is_empty());
+    let Some(code) = code else {
+        return Err(ApiError::TotpRequired);
+    };
+    account
+        .totp_secret
+        .as_deref()
+        .and_then(|secret| totp::verify_counter(secret, code, now_unix()))
+        .ok_or(ApiError::TotpInvalid)
+}
+
+/// Burn `counter` for this account: rejects replays via both the
+/// in-memory guard (keyed per user+secret, so a re-setup with a fresh
+/// secret is not blocked by the old factor's counters) and the persisted
+/// `users.totp_last_counter` CAS, which survives restarts.
+fn claim_totp(state: &AppState, account: &User, counter: u64) -> ApiResult<()> {
+    let secret = account.totp_secret.as_deref().unwrap_or_default();
+    let guard_key = format!("{}:{}", account.id, hash_session_token(secret));
+    if !state.totp_replay.check_and_record(&guard_key, counter) {
+        return Err(ApiError::TotpInvalid);
+    }
+    let claimed = state
+        .db
+        .with_conn(|conn| claim_totp_counter(conn, &account.id, counter))?;
+    if !claimed {
+        return Err(ApiError::TotpInvalid);
+    }
+    Ok(())
+}
+
+/// Rate-limit, verify, and claim a required TOTP code in one step.
+fn require_totp(state: &AppState, account: &User, code: Option<&str>) -> ApiResult<()> {
+    if code.map(str::trim).is_some_and(|c| !c.is_empty()) {
+        check_totp_rate(state, &account.id)?;
+    }
+    let counter = totp_counter(account, code)?;
+    claim_totp(state, account, counter)
+}
+
+/// Rotate the caller's session after a credential-grade change (password
+/// change, TOTP enable/disable): the old token dies, every other session
+/// is revoked, and fresh session+CSRF cookies ride the response. If the
+/// session vanished concurrently the change already committed, so the
+/// honest answer is 401 — log in again with the new credentials.
+fn rotated_response(
+    state: &AppState,
+    user: &AuthUser,
+    headers: &HeaderMap,
+    ip: &str,
+) -> ApiResult<Response> {
+    let ua = user_agent(headers);
+    let session = rotate_session(
+        &state.db,
+        &user.user_id,
+        &user.session_id,
+        true,
+        ua.as_deref(),
+        Some(ip),
+    )?
+    .ok_or(ApiError::Unauthorized)?;
+    Ok(with_session_cookies(
+        StatusCode::NO_CONTENT.into_response(),
+        &session,
+        state.config.cookie_secure,
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Recovery bundle (wrap + salt + verifier) update resolution
 // ---------------------------------------------------------------------------
 
@@ -296,7 +425,7 @@ async fn resolve_recovery(
     }
     let wrap_action = match wrap {
         Some(Some(value)) => {
-            validate_b64("recoveryWrap", &value, 32, 512)?;
+            validate_b64("recoveryWrap", &value, 40, 40)?; // AES-KW of a 256-bit master key: exactly 40
             FieldAction::Set(value)
         }
         Some(None) => unreachable!("handled above"),
@@ -394,7 +523,7 @@ fn validate_rewrapped(rewrapped: &[RewrappedNode]) -> ApiResult<Vec<String>> {
         validate_b64("metaIv", &node.meta_iv, 12, 12)?;
         validate_b64("metaCt", &node.meta_ct, 16, 48 * 1024)?;
         if let Some(wrapped) = &node.wrapped_key {
-            validate_b64("wrappedKey", wrapped, 32, 128)?;
+            validate_b64("wrappedKey", wrapped, 40, 40)?; // AES-KW of a 256-bit file key: exactly 40
         }
         ids.push(id);
     }
@@ -605,8 +734,14 @@ struct LoginStartRequest {
 /// endpoint cannot be used to enumerate accounts.
 async fn login_start(
     State(state): State<AppState>,
+    ip: Option<Extension<ClientIp>>,
     ApiJson(req): ApiJson<LoginStartRequest>,
 ) -> ApiResult<Json<crate::auth::Salts>> {
+    // Rate limited per IP like every other auth endpoint: unauthenticated
+    // salt fetches must not be an unmetered oracle / amplification path.
+    state
+        .auth_limiter
+        .check(&format!("{}:login-start", client_ip(&ip)))?;
     let username = req.username.trim();
     // Even malformed usernames get fake salts rather than an error that
     // distinguishes them; cap length so HMAC input stays sane.
@@ -632,6 +767,10 @@ struct LoginRequest {
     verifier: String,
     #[serde(default)]
     totp: Option<String>,
+    #[serde(default)]
+    totp_code: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
 }
 
 /// `POST /api/auth/login` -> `{user}` + session/CSRF cookies.
@@ -647,6 +786,13 @@ async fn login(
     let ip = client_ip(&ip);
     state.auth_limiter.check(&ip)?;
     let username = req.username.trim().to_string();
+    // Per-account budget in addition to per-IP, keyed on the submitted
+    // username (known or not, so the limit itself is not an enumeration
+    // oracle): credential stuffing one account from many IPs is capped.
+    state.auth_limiter.check(&format!(
+        "login-account:{}",
+        username.to_ascii_lowercase()
+    ))?;
     let verifier_ok_shape = validate_b64("verifier", &req.verifier, 32, 32).is_ok()
         && username.len() <= 128;
     let user = if verifier_ok_shape {
@@ -671,25 +817,22 @@ async fn login(
         return Err(ApiError::Unauthorized);
     }
     if user.totp_enabled {
-        match req.totp.as_deref().map(str::trim) {
-            None | Some("") => return Err(ApiError::TotpRequired),
-            Some(code) => {
-                let valid = user
-                    .totp_secret
-                    .as_deref()
-                    .map(|secret| totp::verify_now(secret, code))
-                    .unwrap_or(false);
-                if !valid {
-                    audit_ignored(
-                        &state,
-                        Some(&user.id),
-                        actions::LOGIN_FAILED,
-                        Some("totp"),
-                        Some(&ip),
-                    );
-                    return Err(ApiError::TotpInvalid);
-                }
+        let code = req
+            .totp
+            .as_deref()
+            .or(req.totp_code.as_deref())
+            .or(req.code.as_deref());
+        if let Err(err) = require_totp(&state, &user, code) {
+            if matches!(err, ApiError::TotpInvalid) {
+                audit_ignored(
+                    &state,
+                    Some(&user.id),
+                    actions::LOGIN_FAILED,
+                    Some("totp"),
+                    Some(&ip),
+                );
             }
+            return Err(err);
         }
     }
     let ua = user_agent(&headers);
@@ -789,17 +932,27 @@ struct PasswordChangeRequest {
     recovery_verifier: Option<Option<String>>,
     #[serde(default)]
     totp: Option<String>,
+    #[serde(default)]
+    totp_code: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
 }
 
 /// `POST /api/me/password`: verify the current verifier, then atomically
 /// install new salts/verifier, the exact rewrapped node set, and any
-/// recovery-bundle update; revoke every other session. A node-set
-/// mismatch (concurrent upload, stale client) is a 409 with no writes.
+/// recovery-bundle update; rotate the caller's session and revoke every
+/// other session. When TOTP is enabled a valid, unreplayed code is
+/// REQUIRED (a stolen session + password must not downgrade the second
+/// factor by omission). A node-set mismatch (concurrent upload, stale
+/// client) is a 409 with no writes.
 async fn change_password(
     State(state): State<AppState>,
     user: AuthUser,
+    ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<PasswordChangeRequest>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
+    let ip = client_ip(&ip);
     state
         .auth_limiter
         .check(&format!("{}:password", user.user_id))?;
@@ -824,18 +977,22 @@ async fn change_password(
     if !verify_verifier_async(req.current_verifier, account.verifier_hash.clone()).await {
         return Err(ApiError::Unauthorized);
     }
-    if account.totp_enabled {
-        if let Some(code) = req.totp.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-            let valid = account
-                .totp_secret
-                .as_deref()
-                .map(|secret| totp::verify_now(secret, code))
-                .unwrap_or(false);
-            if !valid {
-                return Err(ApiError::TotpInvalid);
-            }
+    // TOTP is mandatory when enabled; verify now, claim (burn) only
+    // after the remaining validation so a malformed request does not
+    // waste the user's code.
+    let totp_claim = if account.totp_enabled {
+        let code = req
+            .totp
+            .as_deref()
+            .or(req.totp_code.as_deref())
+            .or(req.code.as_deref());
+        if code.map(str::trim).is_some_and(|c| !c.is_empty()) {
+            check_totp_rate(&state, &account.id)?;
         }
-    }
+        Some(totp_counter(&account, code)?)
+    } else {
+        None
+    };
     let recovery = resolve_recovery(
         req.recovery_wrap,
         req.recovery_salt,
@@ -846,6 +1003,9 @@ async fn change_password(
     )
     .await?;
     let new_hash = hash_verifier_async(req.new_verifier).await?;
+    if let Some(counter) = totp_claim {
+        claim_totp(&state, &account, counter)?;
+    }
     let expected_old_hash = account.verifier_hash.clone();
     state.db.with_tx(|tx| {
         // CAS on the verifier hash we checked: if the password changed
@@ -896,7 +1056,7 @@ async fn change_password(
         )?;
         Ok(())
     })?;
-    Ok(StatusCode::NO_CONTENT)
+    rotated_response(&state, &user, &headers, &ip)
 }
 
 #[derive(Debug, Serialize)]
@@ -906,19 +1066,45 @@ struct TotpSetupResponse {
     otpauth_url: String,
 }
 
-/// `POST /api/me/totp/setup` -> `{secret, otpauthUrl}`. The secret is
-/// stored pending (`totp_enabled = 0`) until confirmed; a fresh setup
-/// replaces a pending one. Replacing an *enabled* factor requires
-/// disabling it first (with the verifier), so a hijacked session cannot
-/// silently swap the second factor.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TotpSetupRequest {
+    #[serde(default)]
+    verifier: Option<String>,
+    #[serde(default)]
+    current_verifier: Option<String>,
+}
+
+/// `POST /api/me/totp/setup` `{verifier}` -> `{secret, otpauthUrl}`. The
+/// current verifier is REQUIRED and the endpoint is rate limited: a
+/// hijacked session alone must not mint a pending secret (which would
+/// also clobber an in-progress setup). The secret is stored pending
+/// (`totp_enabled = 0`) until confirmed; a fresh setup replaces a
+/// pending one. Replacing an *enabled* factor requires disabling it
+/// first (verifier + code), so the factor cannot be silently swapped.
 async fn totp_setup(
     State(state): State<AppState>,
     user: AuthUser,
+    ApiJson(req): ApiJson<TotpSetupRequest>,
 ) -> ApiResult<Json<TotpSetupResponse>> {
+    state
+        .auth_limiter
+        .check(&format!("{}:totp-setup", user.user_id))?;
     let account = state
         .db
         .with_conn(|conn| user_by_id(conn, &user.user_id))?
         .ok_or(ApiError::Unauthorized)?;
+    let verifier = req
+        .verifier
+        .as_deref()
+        .or(req.current_verifier.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or(ApiError::Unauthorized)?;
+    validate_verifier_field("verifier", verifier)?;
+    if !verify_verifier_async(verifier.to_string(), account.verifier_hash.clone()).await {
+        return Err(ApiError::Unauthorized);
+    }
     if account.totp_enabled {
         return Err(ApiError::conflict(
             "two-factor authentication is already enabled; disable it first",
@@ -927,8 +1113,8 @@ async fn totp_setup(
     let secret = totp::generate_secret();
     state.db.with_conn(|conn| {
         conn.execute(
-            "UPDATE users SET totp_secret = ?1, totp_enabled = 0, updated_at = ?2 \
-             WHERE id = ?3",
+            "UPDATE users SET totp_secret = ?1, totp_enabled = 0, \
+                    totp_last_counter = NULL, updated_at = ?2 WHERE id = ?3",
             params![secret, now_unix(), user.user_id],
         )?;
         Ok::<_, ApiError>(())
@@ -942,16 +1128,25 @@ async fn totp_setup(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TotpConfirmRequest {
-    code: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    totp: Option<String>,
+    #[serde(default)]
+    totp_code: Option<String>,
 }
 
-/// `POST /api/me/totp/confirm` `{code}` -> 204 once a valid code proves
-/// the authenticator holds the pending secret.
+/// `POST /api/me/totp/confirm` `{code}` -> 204 once a valid, unreplayed
+/// code proves the authenticator holds the pending secret. Enabling the
+/// factor rotates the caller's session and revokes every other session.
 async fn totp_confirm(
     State(state): State<AppState>,
     user: AuthUser,
+    ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<TotpConfirmRequest>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
+    let ip = client_ip(&ip);
     state
         .auth_limiter
         .check(&format!("{}:totp-confirm", user.user_id))?;
@@ -959,14 +1154,17 @@ async fn totp_confirm(
         .db
         .with_conn(|conn| user_by_id(conn, &user.user_id))?
         .ok_or(ApiError::Unauthorized)?;
-    let Some(secret) = account.totp_secret.as_deref() else {
+    if account.totp_secret.is_none() {
         return Err(ApiError::conflict(
             "no two-factor setup in progress; start setup first",
         ));
-    };
-    if !totp::verify_now(secret, req.code.trim()) {
-        return Err(ApiError::TotpInvalid);
     }
+    let code = req
+        .code
+        .as_deref()
+        .or(req.totp.as_deref())
+        .or(req.totp_code.as_deref());
+    require_totp(&state, &account, code)?;
     if !account.totp_enabled {
         state.db.with_tx(|tx| {
             tx.execute(
@@ -982,8 +1180,9 @@ async fn totp_confirm(
             )?;
             Ok(())
         })?;
+        return rotated_response(&state, &user, &headers, &ip);
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -993,17 +1192,24 @@ struct TotpDisableRequest {
     #[serde(default)]
     totp: Option<String>,
     #[serde(default)]
+    totp_code: Option<String>,
+    #[serde(default)]
     code: Option<String>,
 }
 
-/// `DELETE /api/me/totp` `{verifier}` -> 204. The current verifier is
-/// required so a stolen session alone cannot remove the second factor;
-/// a TOTP code, when supplied, must also be valid.
+/// `DELETE /api/me/totp` `{verifier, totp}` -> 204. The current verifier
+/// AND (when the factor is enabled) a valid, unreplayed TOTP code are
+/// both required, so neither a stolen session nor session+password can
+/// remove the second factor. Disabling rotates the caller's session and
+/// revokes every other session.
 async fn totp_disable(
     State(state): State<AppState>,
     user: AuthUser,
+    ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<TotpDisableRequest>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
+    let ip = client_ip(&ip);
     state
         .auth_limiter
         .check(&format!("{}:totp-disable", user.user_id))?;
@@ -1015,28 +1221,18 @@ async fn totp_disable(
     if !verify_verifier_async(req.verifier, account.verifier_hash.clone()).await {
         return Err(ApiError::Unauthorized);
     }
-    let code = req
-        .totp
-        .as_deref()
-        .or(req.code.as_deref())
-        .map(str::trim)
-        .filter(|c| !c.is_empty());
     if account.totp_enabled {
-        if let Some(code) = code {
-            let valid = account
-                .totp_secret
-                .as_deref()
-                .map(|secret| totp::verify_now(secret, code))
-                .unwrap_or(false);
-            if !valid {
-                return Err(ApiError::TotpInvalid);
-            }
-        }
+        let code = req
+            .totp
+            .as_deref()
+            .or(req.totp_code.as_deref())
+            .or(req.code.as_deref());
+        require_totp(&state, &account, code)?;
     }
     state.db.with_tx(|tx| {
         tx.execute(
-            "UPDATE users SET totp_secret = NULL, totp_enabled = 0, updated_at = ?1 \
-             WHERE id = ?2",
+            "UPDATE users SET totp_secret = NULL, totp_enabled = 0, \
+                    totp_last_counter = NULL, updated_at = ?1 WHERE id = ?2",
             params![now_unix(), user.user_id],
         )?;
         if account.totp_enabled {
@@ -1050,7 +1246,12 @@ async fn totp_disable(
         }
         Ok(())
     })?;
-    Ok(StatusCode::NO_CONTENT)
+    if account.totp_enabled {
+        rotated_response(&state, &user, &headers, &ip)
+    } else {
+        // No factor was enabled: nothing credential-grade changed.
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
 }
 
 /// `GET /api/audit?limit=&offset=` -> the caller's audit entries,
@@ -1499,7 +1700,8 @@ async fn recovery_reset(
         tx.execute(
             "UPDATE users SET auth_salt = ?1, master_salt = ?2, verifier_hash = ?3, \
                     recovery_wrap = ?4, recovery_salt = ?5, recovery_verifier_hash = ?6, \
-                    totp_secret = NULL, totp_enabled = 0, updated_at = ?7 WHERE id = ?8",
+                    totp_secret = NULL, totp_enabled = 0, totp_last_counter = NULL, \
+                    updated_at = ?7 WHERE id = ?8",
             params![
                 req.new_auth_salt,
                 req.new_master_salt,
@@ -1571,7 +1773,39 @@ async fn middleware(State(state): State<AppState>, mut req: Request, next: Next)
     // Pre-checks that can short-circuit. Their responses still pass
     // through the header post-processing below.
     let mut early: Option<Response> = None;
-    if path.starts_with("/api/public/shares/") || path == "/api/public/shares" {
+    // Plaintext refusal: in production, a trusted proxy reporting a
+    // non-HTTPS scheme means the request crossed the internet in the
+    // clear (or the proxy is misconfigured) — refuse rather than
+    // redirect, since a redirect target would have to trust `Host`.
+    // Forwarded headers are read ONLY under the operator's explicit
+    // proxy declaration; otherwise they are spoofable and ignored.
+    // An absent header is allowed (direct health checks); the proxy
+    // must strip/overwrite it on every forwarded request.
+    if state.config.production && state.config.behind_tls_proxy {
+        if let Some(proto) = forwarded_proto(req.headers()) {
+            if proto != "https" {
+                early = Some(
+                    (
+                        StatusCode::UPGRADE_REQUIRED,
+                        Json(serde_json::json!({
+                            "error": "https_required",
+                            "message": "this server requires HTTPS",
+                        })),
+                    )
+                        .into_response(),
+                );
+            }
+        }
+    }
+    // RESIDUAL (slice E, shares.rs is outside this slice's edit set):
+    // the public-share metadata handler still writes `access_count` and
+    // an audit row on every unauthenticated meta fetch, so link holders
+    // can inflate the counter / audit log (bounded by the 60/min/IP
+    // limiter below). Fix in shares.rs: count/audit only on first chunk
+    // download, or dedupe per (share, IP) over a window.
+    if early.is_none()
+        && (path.starts_with("/api/public/shares/") || path == "/api/public/shares")
+    {
         if let Err(err) = state.share_limiter.check(&ip) {
             early = Some(err.into_response());
         }
@@ -1605,7 +1839,18 @@ async fn middleware(State(state): State<AppState>, mut req: Request, next: Next)
 
     let status = response.status();
     let headers = response.headers_mut();
-    set_header(headers, header::CONTENT_SECURITY_POLICY, CSP);
+    // Security headers on EVERY response — API, static, SPA shell, and
+    // every error/early-exit path above — because this middleware wraps
+    // the whole router and post-processes whatever came back.
+    set_header(
+        headers,
+        header::CONTENT_SECURITY_POLICY,
+        if state.config.tls_declared() {
+            CSP_PRODUCTION
+        } else {
+            CSP
+        },
+    );
     set_header(headers, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set_header(headers, header::REFERRER_POLICY, "no-referrer");
     set_header(
@@ -1615,43 +1860,74 @@ async fn middleware(State(state): State<AppState>, mut req: Request, next: Next)
     );
     set_header(
         headers,
+        header::HeaderName::from_static("cross-origin-embedder-policy"),
+        "require-corp",
+    );
+    set_header(
+        headers,
         header::HeaderName::from_static("cross-origin-resource-policy"),
         "same-origin",
     );
     set_header(
         headers,
         header::HeaderName::from_static("permissions-policy"),
-        "camera=(), microphone=(), geolocation=(), payment=()",
+        PERMISSIONS_POLICY,
     );
     set_header(headers, header::HeaderName::from_static("x-frame-options"), "DENY");
-    if state.config.cookie_secure {
+    set_header(
+        headers,
+        header::HeaderName::from_static("x-permitted-cross-domain-policies"),
+        "none",
+    );
+    // HSTS (preload-ready) only when TLS is explicitly declared in
+    // production. Sending it over plaintext HTTP is ignored by browsers
+    // at best and can pin a dev hostname to HTTPS at worst; inferring
+    // TLS from cookie_secure or request headers is not done.
+    if state.config.tls_declared() {
         set_header(
             headers,
             header::STRICT_TRANSPORT_SECURITY,
-            "max-age=31536000; includeSubDomains",
+            "max-age=63072000; includeSubDomains; preload",
+        );
+    }
+    // Logout also drops cached pages/assets. `"storage"` is deliberately
+    // not cleared: it would wipe theme/view preferences and the local
+    // device store; session/CSRF cookies are cleared by the handler.
+    if method == Method::POST && path == "/api/auth/logout" && status.is_success() {
+        set_header(
+            headers,
+            header::HeaderName::from_static("clear-site-data"),
+            "\"cache\"",
         );
     }
     if status == StatusCode::TOO_MANY_REQUESTS {
         set_header(headers, header::RETRY_AFTER, "60");
     }
 
-    // Cache policy: API (incl. public shares and chunks) is never
-    // stored; hashed build assets are immutable; the SPA shell is
-    // revalidated every load so deploys take effect immediately.
+    // Cache policy: API (incl. public shares and chunks), the integrity
+    // manifest, every HTML response (SPA shell incl. share pages — so a
+    // redeploy's new SRI hashes are picked up immediately), and every
+    // error are never stored. Hashed build assets are immutable. Other
+    // static files (theme-init.js, favicon) revalidate.
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    if path.starts_with("/api/") {
-        set_header(headers, header::CACHE_CONTROL, "no-store");
-    } else if path.starts_with("/assets/") && status.is_success() {
+    if path.starts_with("/assets/") && status.is_success() {
         set_header(
             headers,
             header::CACHE_CONTROL,
             "public, max-age=31536000, immutable",
         );
-    } else if path == "/" || path == "/index.html" || content_type.starts_with("text/html") {
+    } else if path.starts_with("/api/")
+        || path == "/api"
+        || path == "/.well-known/umbra-integrity.json"
+        || content_type.starts_with("text/html")
+        || !status.is_success()
+    {
+        set_header(headers, header::CACHE_CONTROL, "no-store");
+    } else {
         set_header(headers, header::CACHE_CONTROL, "no-cache");
     }
 
@@ -1677,6 +1953,120 @@ async fn middleware(State(state): State<AppState>, mut req: Request, next: Next)
     response
 }
 
+/// Scheme reported by the declared TLS proxy: first value of
+/// `X-Forwarded-Proto`, else `proto=` from RFC 7239 `Forwarded`.
+/// Callers must gate on `behind_tls_proxy` — untrusted, this is
+/// attacker-controlled. Returns lowercased, unquoted value.
+fn forwarded_proto(headers: &HeaderMap) -> Option<String> {
+    if let Some(value) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+        let first = value.split(',').next().unwrap_or("").trim();
+        if !first.is_empty() {
+            return Some(first.to_ascii_lowercase());
+        }
+    }
+    let forwarded = headers.get(header::FORWARDED).and_then(|v| v.to_str().ok())?;
+    for part in forwarded.split(';') {
+        if let Some((key, value)) = part.trim().split_once('=') {
+            if key.trim().eq_ignore_ascii_case("proto") {
+                return Some(
+                    value
+                        .trim()
+                        .trim_matches('"')
+                        .split(',')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase(),
+                );
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Integrity manifest
+// ---------------------------------------------------------------------------
+
+/// Compute the SHA-384 manifest of the resolved web dist, once at
+/// startup. Returns the JSON body, or `None` when no frontend build
+/// exists / anything cannot be read — a partial manifest would be a
+/// false claim, so any failure is an honest 404 from the endpoint.
+///
+/// Honesty note: the manifest is served by the same origin it describes,
+/// so it cannot authenticate that origin against an active MITM (who
+/// could rewrite both). Its value is out-of-band comparison: monitors,
+/// release tooling, or a pinned copy can detect a changed/corrupted
+/// deploy. In-page enforcement is SRI on the HTML (build-time, slice B),
+/// which is why HTML is `no-store`.
+pub fn compute_integrity_manifest(config: &crate::config::Config) -> Option<String> {
+    let web_dir = config.resolve_web_dir()?;
+    let mut files = BTreeMap::new();
+    collect_integrity(&web_dir, &web_dir, 0, &mut files)?;
+    if files.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&serde_json::json!({
+        "version": 1,
+        "algorithm": "sha384",
+        "files": files,
+    }))
+    .ok()
+}
+
+fn collect_integrity(
+    root: &FsPath,
+    dir: &FsPath,
+    depth: usize,
+    out: &mut BTreeMap<String, String>,
+) -> Option<()> {
+    // Bounded walk: a dist tree is small; anything else is not a dist.
+    if depth > 16 || out.len() > 10_000 {
+        return None;
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(dir).ok()?.collect::<Result<_, _>>().ok()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        // Never follow symlinks out of the dist tree.
+        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_integrity(root, &entry.path(), depth + 1, out)?;
+        } else if meta.is_file() {
+            let path = entry.path();
+            let rel = path.strip_prefix(root).ok()?;
+            let key = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+            let mut file = std::fs::File::open(entry.path()).ok()?;
+            let mut hasher = Sha384::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            out.insert(key, format!("sha384-{}", BASE64.encode(hasher.finalize())));
+        }
+    }
+    Some(())
+}
+
+/// `GET /.well-known/umbra-integrity.json` — startup-cached manifest,
+/// or an honest JSON 404 when no frontend build is present.
+async fn integrity_manifest(State(state): State<AppState>) -> Response {
+    match state.integrity_manifest.as_ref() {
+        Some(body) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone()))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => ApiError::NotFound.into_response(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Router assembly
 // ---------------------------------------------------------------------------
@@ -1700,6 +2090,7 @@ fn account_routes() -> Router<AppState> {
         .route("/api/me/totp", delete(totp_disable))
         .route("/api/audit", get(audit))
         .route("/api/health", get(health))
+        .route("/.well-known/umbra-integrity.json", get(integrity_manifest))
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
 }
 
@@ -1740,7 +2131,9 @@ async fn spa_fallback(
         Ok(bytes) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(header::CACHE_CONTROL, "no-cache")
+            // no-store (also enforced by middleware): a redeploy's new
+            // SRI hashes in the shell must be picked up immediately.
+            .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from(bytes))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         Err(_) => ApiError::NotFound.into_response(),

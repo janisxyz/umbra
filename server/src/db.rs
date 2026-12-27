@@ -42,7 +42,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use crate::error::{ApiError, ApiResult};
 
 /// Current schema version, stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Database handle. See module docs; share via `Arc<Db>`.
 pub struct Db {
@@ -163,6 +163,12 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
         // the SHA-256 hash of a reset token is stored.
         tx.execute_batch(SCHEMA_V2)?;
     }
+    if version < 3 {
+        // v3: TOTP replay resistance. `totp_last_counter` is the highest
+        // accepted TOTP time-step counter; a code at or below it is a
+        // replay and must be rejected (see `claim_totp_counter`).
+        tx.execute_batch(SCHEMA_V3)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     tracing::info!(schema_version = SCHEMA_VERSION, "database migrated");
@@ -263,6 +269,10 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE INDEX IF NOT EXISTS idx_audit_user_created ON audit(user_id, created_at DESC);
 ";
 
+const SCHEMA_V3: &str = "
+ALTER TABLE users ADD COLUMN totp_last_counter INTEGER;
+";
+
 const SCHEMA_V2: &str = "
 ALTER TABLE users ADD COLUMN recovery_salt TEXT;
 ALTER TABLE users ADD COLUMN recovery_verifier_hash TEXT;
@@ -338,13 +348,16 @@ pub struct User {
     pub recovery_wrap: Option<String>,
     pub totp_secret: Option<String>,
     pub totp_enabled: bool,
+    /// Highest accepted TOTP counter (replay guard, schema v3).
+    pub totp_last_counter: Option<i64>,
     pub quota_bytes: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 const USER_COLUMNS: &str = "id, username, auth_salt, master_salt, verifier_hash, \
-    recovery_wrap, totp_secret, totp_enabled, quota_bytes, created_at, updated_at";
+    recovery_wrap, totp_secret, totp_enabled, totp_last_counter, quota_bytes, \
+    created_at, updated_at";
 
 fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
@@ -356,9 +369,10 @@ fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         recovery_wrap: row.get(5)?,
         totp_secret: row.get(6)?,
         totp_enabled: row.get::<_, i64>(7)? != 0,
-        quota_bytes: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        totp_last_counter: row.get(8)?,
+        quota_bytes: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
@@ -392,6 +406,22 @@ pub fn user_by_id(conn: &Connection, id: &str) -> ApiResult<Option<User>> {
 /// Like [`user_by_id`] but maps a missing row to [`ApiError::NotFound`].
 pub fn require_user(conn: &Connection, id: &str) -> ApiResult<User> {
     user_by_id(conn, id)?.ok_or(ApiError::NotFound)
+}
+
+/// Atomically claim TOTP `counter` for a user: succeeds (`true`) iff it
+/// is strictly greater than every previously accepted counter. This is
+/// the persisted replay check — one observed code works exactly once,
+/// across login/confirm/password-change/disable and across restarts.
+/// Callers must only claim after the code verified against the secret
+/// (and, where applicable, after the password verifier checked out).
+pub fn claim_totp_counter(conn: &Connection, user_id: &str, counter: u64) -> ApiResult<bool> {
+    let counter = i64::try_from(counter).map_err(|_| ApiError::TotpInvalid)?;
+    let changed = conn.execute(
+        "UPDATE users SET totp_last_counter = ?1 WHERE id = ?2 \
+         AND (totp_last_counter IS NULL OR totp_last_counter < ?1)",
+        rusqlite::params![counter, user_id],
+    )?;
+    Ok(changed == 1)
 }
 
 /// Bytes of ciphertext currently stored for a user (files only; folders

@@ -1,0 +1,167 @@
+# PROPOSED hardened CI workflow — NOT live yet.
+#
+# A maintainer must copy this file over .github/workflows/ci.yml
+# (the automation that prepared it cannot push workflow files):
+#
+#     cp docs/ci-workflow-proposed.yml .github/workflows/ci.yml
+#
+# Before committing, re-resolve each pinned SHA against its tag if
+# time has passed, e.g.:
+#     gh api repos/actions/checkout/git/ref/tags/v4.4.0 --jq .object.sha
+# Keep the trailing "# vX.Y.Z" comments: Dependabot uses them to bump
+# SHA + version together (see .github/dependabot.yml).
+#
+# Hardening vs. the previous workflow:
+#   * every action pinned to a full commit SHA (tags are mutable);
+#   * least-privilege token (contents: read), checkout credentials
+#     not persisted into the workspace;
+#   * locked installs only (cargo --locked / npm ci, no fallbacks);
+#   * cargo audit + npm audit gate the build;
+#   * CycloneDX SBOMs generated and uploaded as artifacts.
+# See docs/SUPPLY_CHAIN.md.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Server (fmt, clippy, test, audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Pinned by SHA, the ref no longer names a toolchain, so state
+      # it explicitly.
+      - name: Install Rust (stable, with clippy and rustfmt)
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      # Known-vulnerability gate (RustSec advisory DB). Installed
+      # --locked so the tool itself is built from pinned deps.
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies
+        run: cargo audit
+
+  web:
+    name: Web (typecheck, test, build, audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # Lockfile-only install; fails if package.json and the lockfile
+      # disagree. No `npm install` fallback.
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+  sbom:
+    name: SBOM (CycloneDX)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Generate SBOMs
+        run: |
+          mkdir -p sbom
+          cargo install cargo-cyclonedx --locked
+          (cd server && cargo cyclonedx --format json)
+          mv server/*.cdx.json sbom/umbra-server.cdx.json
+          (cd web && npm ci --no-audit --no-fund \
+            && npm sbom --sbom-format cyclonedx > ../sbom/umbra-web.cdx.json)
+
+      - name: Upload SBOMs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom
+          path: sbom/
+          if-no-files-found: error
+          retention-days: 90
+
+  docker:
+    name: Docker image build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          tags: umbra:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

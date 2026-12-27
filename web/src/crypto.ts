@@ -22,6 +22,13 @@
  * Encodings: salts, verifier, IVs, ciphertexts and wrapped keys are standard
  * base64 (padded) on the wire. Only the share fragment payload is base64url.
  * AAD node ids are the UTF-8 bytes of the UUID string.
+ *
+ * Parameter pinning (MITM/downgrade hardening): every KDF/cipher parameter
+ * below is a client-side constant. No iteration count, hash, key length,
+ * salt length, IV length or chunk size is ever taken from a server
+ * response; `assertPinnedCryptoParams` rejects a response that tries to
+ * supply a different value, and server-supplied salts/wraps/IVs are
+ * validated for exact length and canonical base64 before use.
  */
 
 import type {
@@ -36,9 +43,20 @@ import type {
 // ---------------------------------------------------------------------------
 
 export const PBKDF2_ITERATIONS = 600_000;
+/** Pinned PBKDF2 PRF. Never negotiated with the server. */
+export const PBKDF2_HASH = 'SHA-256';
+/** Pinned derived-key size for every PBKDF2 use (auth/master/recovery/share). */
+export const AES_KEY_BITS = 256;
 export const SALT_BYTES = 16;
 export const IV_BYTES = 12;
 export const KEY_BYTES = 32;
+/** AES-KW wrap of a 256-bit key: 32 key bytes + 8 integrity bytes. */
+export const WRAPPED_KEY_BYTES = KEY_BYTES + 8;
+/** Share fragment payload: fileKey raw || shareMetaKey raw. */
+export const SHARE_PAYLOAD_BYTES = KEY_BYTES * 2;
+/** Stored share password wrap: salt || iv || payload ct || GCM tag. */
+export const SHARE_PASSWORD_WRAP_BYTES =
+  SALT_BYTES + IV_BYTES + SHARE_PAYLOAD_BYTES + 16;
 /** Plaintext chunk size: 4 MiB. Ciphertext chunk = IV (12) || ct || GCM tag (16). */
 export const PLAIN_CHUNK_SIZE = 4 * 1024 * 1024;
 /** Overhead added to every stored chunk: 12-byte IV + 16-byte GCM tag. */
@@ -158,6 +176,154 @@ export function fromBase64Url(value: string): Bytes {
 export const b64 = toBase64;
 export const b64url = toBase64Url;
 
+/**
+ * Validate a server-supplied base64 value before it is used as key
+ * material: it must be a string, decode to exactly `byteLength` bytes
+ * (or at least that many when `exact` is false, for ciphertexts), and be
+ * canonical padded standard base64 — re-encoding the decoded bytes must
+ * reproduce the input byte-for-byte. That rejects missing/extra padding,
+ * non-zero pad bits and alternate encodings a MITM could use to smuggle
+ * a different salt/IV/wrap past shape checks. Returns the value.
+ */
+export function assertCanonicalBase64(
+  value: unknown,
+  byteLength: number,
+  label: string,
+  exact = true,
+): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new CryptoError(`Invalid ${label}: expected base64.`);
+  }
+  const bytes = fromBase64(value);
+  if (exact ? bytes.byteLength !== byteLength : bytes.byteLength < byteLength) {
+    throw new CryptoError(
+      `Invalid ${label}: expected ${exact ? 'exactly' : 'at least'} ${byteLength} bytes.`,
+    );
+  }
+  if (toBase64(bytes) !== value) {
+    throw new CryptoError(`Invalid ${label}: non-canonical base64.`);
+  }
+  return value;
+}
+
+/** Validate one server-supplied KDF salt: exactly SALT_BYTES, canonical. */
+export function validateSalt(value: unknown, label = 'salt'): string {
+  return assertCanonicalBase64(value, SALT_BYTES, label);
+}
+
+/**
+ * Validate the auth/master salt pair from login/start (or any server
+ * response): both exactly SALT_BYTES canonical base64, and — critically —
+ * not equal to each other. Domain separation already keeps the verifier
+ * distinct from the master key under equal salts, but a server handing
+ * back one salt for both is either broken or attacking, so the client
+ * refuses before deriving anything.
+ */
+export function validateSaltPair(authSalt: unknown, masterSalt: unknown): Salts {
+  const auth = validateSalt(authSalt, 'authSalt');
+  const master = validateSalt(masterSalt, 'masterSalt');
+  if (auth === master) {
+    throw new CryptoError(
+      'Server returned identical auth and master salts; refusing to derive keys.',
+    );
+  }
+  return { authSalt: auth, masterSalt: master };
+}
+
+const KNOWN_DIGESTS = new Set([
+  'md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512', 'sha512224',
+  'sha512256', 'sha3224', 'sha3256', 'sha3384', 'sha3512',
+]);
+
+function normalizedParamName(key: string): string {
+  return key.toLowerCase().replace(/[_-]/g, '');
+}
+
+function normalizedParamValue(value: unknown): string | null {
+  return typeof value === 'string'
+    ? value.toLowerCase().replace(/[_\s-]/g, '')
+    : null;
+}
+
+/**
+ * Downgrade tripwire for server JSON: recursively inspect a parsed
+ * response and reject any crypto parameter that disagrees with the
+ * pinned client constants. The protocol never sends these fields, so a
+ * response carrying e.g. `iterations: 1`, `kdfHash: "SHA-1"`,
+ * `keyLength: 128` or `saltBytes: 4` is a MITM/broken server trying to
+ * weaken client crypto — refuse instead of silently ignoring it, so the
+ * attempt is visible. Matching values (600000 / SHA-256 / 256 / 16 / 12)
+ * are tolerated but never used; derivation always reads the constants.
+ */
+export function assertPinnedCryptoParams(value: unknown, path = '$'): void {
+  const seen = new WeakSet<object>();
+  const visit = (node: unknown, at: string, depth: number): void => {
+    if (!node || typeof node !== 'object' || depth > 12) return;
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      node.forEach((item, i) => visit(item, `${at}[${i}]`, depth + 1));
+      return;
+    }
+    for (const [key, field] of Object.entries(node as Record<string, unknown>)) {
+      const name = normalizedParamName(key);
+      const here = `${at}.${key}`;
+      const reject = (expected: string): never => {
+        throw new CryptoError(
+          `Server supplied crypto parameter ${here}=${JSON.stringify(field)}; ` +
+            `pinned client value is ${expected}. Refusing (possible downgrade).`,
+        );
+      };
+      if (
+        name === 'iterations' || name === 'pbkdf2iterations' ||
+        name === 'kdfiterations' || name === 'iterationcount'
+      ) {
+        if (field !== PBKDF2_ITERATIONS) reject(String(PBKDF2_ITERATIONS));
+      } else if (
+        name === 'kdf' || name === 'kdfalgorithm' || name === 'pbkdf2algorithm' ||
+        name === 'passwordkdf'
+      ) {
+        const v = normalizedParamValue(field);
+        if (v !== 'pbkdf2' && v !== 'pbkdf2hmacsha256') reject('PBKDF2-HMAC-SHA-256');
+      } else if (name === 'kdfhash' || name === 'pbkdf2hash' || name === 'kdfdigest') {
+        if (normalizedParamValue(field) !== 'sha256') reject(PBKDF2_HASH);
+      } else if (name === 'hash' || name === 'hashalgorithm' || name === 'digest') {
+        // Only trip on recognizable digest names; an opaque file hash in
+        // some other field is not a KDF parameter.
+        const v = normalizedParamValue(field);
+        if (v !== null && KNOWN_DIGESTS.has(v) && v !== 'sha256') reject(PBKDF2_HASH);
+      } else if (
+        name === 'keylength' || name === 'keybits' || name === 'derivedkeylength' ||
+        name === 'derivedkeybits' || name === 'masterkeylength' || name === 'keysizebits'
+      ) {
+        if (field !== AES_KEY_BITS) reject(String(AES_KEY_BITS));
+      } else if (
+        name === 'saltlength' || name === 'saltbytes' || name === 'saltlengthbytes'
+      ) {
+        if (field !== SALT_BYTES) reject(String(SALT_BYTES));
+      } else if (name === 'ivlength' || name === 'ivbytes' || name === 'noncelength') {
+        if (field !== IV_BYTES) reject(String(IV_BYTES));
+      } else if (name === 'plainchunksize') {
+        if (field !== PLAIN_CHUNK_SIZE) reject(String(PLAIN_CHUNK_SIZE));
+      } else if (name === 'kdfversion' || name === 'cryptoversion') {
+        if (field !== 1 && field !== '1' && field !== 'v1') reject('1');
+      } else if (name === 'algorithm' || name === 'cipher') {
+        const v = normalizedParamValue(field);
+        if (
+          v !== null &&
+          (/argon2|scrypt|bcrypt/.test(v) ||
+            (v.includes('pbkdf2') && v !== 'pbkdf2' && v !== 'pbkdf2hmacsha256') ||
+            v.includes('aes128') || v.includes('aes192'))
+        ) {
+          reject('PBKDF2-HMAC-SHA-256 / AES-256-GCM');
+        }
+      }
+      visit(field, here, depth + 1);
+    }
+  };
+  visit(value, path, 0);
+}
+
 /** Random UUID v4 (client-generated node ids). */
 export function uuid(): string {
   const c = globalThis.crypto;
@@ -211,12 +377,17 @@ async function importPassword(password: string, domain: string): Promise<CryptoK
   return importKdfMaterial(concatBytes([utf8.encode(domain), passwordBytes]));
 }
 
-function pbkdf2Params(saltB64: string): Pbkdf2Params {
-  const salt = fromBase64(saltB64);
-  if (salt.byteLength < SALT_BYTES) {
-    throw new CryptoError('Salt is too short.');
+function pbkdf2Params(salt: Bytes): Pbkdf2Params {
+  if (salt.byteLength !== SALT_BYTES) {
+    throw new CryptoError(`Salt must be exactly ${SALT_BYTES} bytes.`);
   }
-  return { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' };
+  // Iterations and hash come only from the pinned constants above —
+  // never from a server response (see assertPinnedCryptoParams).
+  return { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: PBKDF2_HASH };
+}
+
+function pbkdf2ParamsFromB64(saltB64: string, label: string): Pbkdf2Params {
+  return pbkdf2Params(fromBase64(validateSalt(saltB64, label)));
 }
 
 /**
@@ -228,7 +399,11 @@ export async function deriveVerifier(
   authSaltB64: string,
 ): Promise<string> {
   const base = await importPassword(password, AUTH_KDF_DOMAIN);
-  const bits = await subtle().deriveBits(pbkdf2Params(authSaltB64), base, 256);
+  const bits = await subtle().deriveBits(
+    pbkdf2ParamsFromB64(authSaltB64, 'authSalt'),
+    base,
+    AES_KEY_BITS,
+  );
   return toBase64(bits);
 }
 
@@ -243,9 +418,9 @@ export async function deriveMasterKey(
 ): Promise<CryptoKey> {
   const base = await importPassword(password, MASTER_KDF_DOMAIN);
   return subtle().deriveKey(
-    pbkdf2Params(masterSaltB64),
+    pbkdf2ParamsFromB64(masterSaltB64, 'masterSalt'),
     base,
-    { name: 'AES-GCM', length: 256 },
+    { name: 'AES-GCM', length: AES_KEY_BITS },
     true,
     ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
   );
@@ -262,6 +437,8 @@ export async function deriveKeys(
   authSaltB64: string,
   masterSaltB64: string,
 ): Promise<DerivedKeys> {
+  // Reject equal/malformed salts before any derivation (downgrade guard).
+  validateSaltPair(authSaltB64, masterSaltB64);
   const [masterKey, verifierB64] = await Promise.all([
     deriveMasterKey(password, masterSaltB64),
     deriveVerifier(password, authSaltB64),
@@ -294,8 +471,9 @@ async function decryptJson<T>(
   ctB64: string,
   what: string,
 ): Promise<T> {
-  const iv = fromBase64(ivB64);
-  if (iv.byteLength !== IV_BYTES) throw new CryptoError(`Invalid ${what} IV.`);
+  const iv = fromBase64(assertCanonicalBase64(ivB64, IV_BYTES, `${what} IV`));
+  // Ciphertext must be canonical base64 and carry at least a GCM tag.
+  assertCanonicalBase64(ctB64, 16, `${what} ciphertext`, false);
   let plain: ArrayBuffer;
   try {
     plain = await subtle().decrypt(
@@ -316,6 +494,9 @@ async function decryptJson<T>(
   }
 }
 
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function assertNodeMetadata(meta: unknown): asserts meta is NodeMetadata {
   const m = meta as Partial<NodeMetadata> | null;
   if (
@@ -323,12 +504,21 @@ function assertNodeMetadata(meta: unknown): asserts meta is NodeMetadata {
     typeof m !== 'object' ||
     typeof m.name !== 'string' ||
     typeof m.mime !== 'string' ||
-    typeof m.size !== 'number' ||
-    !(typeof m.parentId === 'string' || m.parentId === null) ||
+    !Number.isSafeInteger(m.size) ||
+    (m.size as number) < 0 ||
+    !(m.parentId === null ||
+      (typeof m.parentId === 'string' && UUID_RE.test(m.parentId))) ||
     typeof m.createdAt !== 'string' ||
+    Number.isNaN(Date.parse(m.createdAt)) ||
     typeof m.modifiedAt !== 'string' ||
-    typeof m.chunkCount !== 'number' ||
-    typeof m.plainChunkSize !== 'number'
+    Number.isNaN(Date.parse(m.modifiedAt)) ||
+    !Number.isSafeInteger(m.chunkCount) ||
+    (m.chunkCount as number) < 0 ||
+    // Chunk size is pinned client-side; metadata claiming another size is
+    // not something this client produced and must not steer downloads.
+    m.plainChunkSize !== PLAIN_CHUNK_SIZE ||
+    // Size/chunkCount must already agree here, not only at download time.
+    m.chunkCount !== chunkCountForSize(m.size as number)
   ) {
     throw new CryptoError('Decrypted node metadata has an unexpected shape.');
   }
@@ -381,7 +571,7 @@ export async function decryptMetadata(
 
 /** Random per-file key (AES-256-GCM, extractable so it can be shared/wrapped). */
 export async function createFileKey(): Promise<CryptoKey> {
-  return subtle().generateKey({ name: 'AES-GCM', length: 256 }, true, [
+  return subtle().generateKey({ name: 'AES-GCM', length: AES_KEY_BITS }, true, [
     'encrypt',
     'decrypt',
   ]);
@@ -401,7 +591,7 @@ function masterWrapKey(masterKey: CryptoKey): Promise<CryptoKey> {
   if (!cached) {
     cached = (async () => {
       const raw = await exportKeyRaw(masterKey);
-      return subtle().importKey('raw', raw, { name: 'AES-KW', length: 256 }, false, [
+      return subtle().importKey('raw', raw, { name: 'AES-KW', length: AES_KEY_BITS }, false, [
         'wrapKey',
         'unwrapKey',
       ]);
@@ -430,10 +620,10 @@ export async function unwrapFileKey(
     const wrappingKey = await masterWrapKey(masterKey);
     return await subtle().unwrapKey(
       'raw',
-      fromBase64(wrappedKeyB64),
+      fromBase64(assertCanonicalBase64(wrappedKeyB64, WRAPPED_KEY_BYTES, 'wrapped file key')),
       wrappingKey,
       'AES-KW',
-      { name: 'AES-GCM', length: 256 },
+      { name: 'AES-GCM', length: AES_KEY_BITS },
       true,
       ['encrypt', 'decrypt'],
     );
@@ -461,7 +651,7 @@ export async function importAesGcmKey(raw: ArrayBuffer | Uint8Array): Promise<Cr
   if (bytes.byteLength !== KEY_BYTES) {
     throw new CryptoError('Expected a 256-bit key.');
   }
-  return subtle().importKey('raw', bytes, { name: 'AES-GCM', length: 256 }, true, [
+  return subtle().importKey('raw', bytes, { name: 'AES-GCM', length: AES_KEY_BITS }, true, [
     'encrypt',
     'decrypt',
   ]);
@@ -701,7 +891,7 @@ async function importRecoveryKeyBytes(raw: Bytes): Promise<CryptoKey> {
   if (raw.byteLength !== KEY_BYTES) {
     throw new CryptoError('Recovery key must be 256 bits.');
   }
-  return subtle().importKey('raw', raw, { name: 'AES-KW', length: 256 }, false, [
+  return subtle().importKey('raw', raw, { name: 'AES-KW', length: AES_KEY_BITS }, false, [
     'wrapKey',
     'unwrapKey',
   ]);
@@ -786,7 +976,11 @@ export async function deriveRecoveryVerifier(
   const base = await importKdfMaterial(
     concatBytes([utf8.encode(RECOVERY_KDF_DOMAIN), raw]),
   );
-  const bits = await subtle().deriveBits(pbkdf2Params(recoverySaltB64), base, 256);
+  const bits = await subtle().deriveBits(
+    pbkdf2ParamsFromB64(recoverySaltB64, 'recoverySalt'),
+    base,
+    AES_KEY_BITS,
+  );
   return toBase64(bits);
 }
 
@@ -852,10 +1046,12 @@ export async function unwrapMasterKeyWithRecovery(
   try {
     return await subtle().unwrapKey(
       'raw',
-      fromBase64(recoveryWrapB64),
+      fromBase64(
+        assertCanonicalBase64(recoveryWrapB64, WRAPPED_KEY_BYTES, 'recovery wrap'),
+      ),
       key,
       'AES-KW',
-      { name: 'AES-GCM', length: 256 },
+      { name: 'AES-GCM', length: AES_KEY_BITS },
       true,
       ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
     );
@@ -876,7 +1072,7 @@ export const unwrapMasterKeyForRecovery = unwrapMasterKeyWithRecovery;
 
 /** Random key encrypting a share's public metadata (name/mime/size). */
 export async function createShareMetaKey(): Promise<CryptoKey> {
-  return subtle().generateKey({ name: 'AES-GCM', length: 256 }, true, [
+  return subtle().generateKey({ name: 'AES-GCM', length: AES_KEY_BITS }, true, [
     'encrypt',
     'decrypt',
   ]);
@@ -934,9 +1130,9 @@ export async function wrapSharePayloadWithPassword(
   const iv = randomBytes(IV_BYTES);
   const base = await importPassword(password, SHARE_KDF_DOMAIN);
   const key = await subtle().deriveKey(
-    { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    pbkdf2Params(salt),
     base,
-    { name: 'AES-GCM', length: 256 },
+    { name: 'AES-GCM', length: AES_KEY_BITS },
     false,
     ['encrypt'],
   );
@@ -953,19 +1149,25 @@ export async function unwrapSharePayloadWithPassword(
   passwordWrapB64: string,
   password: string,
 ): Promise<string> {
-  const stored = fromBase64(passwordWrapB64);
+  // Exact pinned shape: canonical base64 of salt || iv || ct || tag for a
+  // 64-byte payload. Anything longer/shorter is not a wrap this client
+  // produced; refuse before deriving (no server-steered lengths).
+  const stored = fromBase64(
+    assertCanonicalBase64(
+      passwordWrapB64,
+      SHARE_PASSWORD_WRAP_BYTES,
+      'share password wrap',
+    ),
+  );
   const headerBytes = SALT_BYTES + IV_BYTES;
-  if (stored.byteLength < headerBytes + 16) {
-    throw new CryptoError('Share password wrap is too short to be valid.');
-  }
   const salt = stored.slice(0, SALT_BYTES);
   const iv = stored.slice(SALT_BYTES, headerBytes);
   const ct = stored.slice(headerBytes);
   const base = await importPassword(password, SHARE_KDF_DOMAIN);
   const key = await subtle().deriveKey(
-    { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    pbkdf2Params(salt),
     base,
-    { name: 'AES-GCM', length: 256 },
+    { name: 'AES-GCM', length: AES_KEY_BITS },
     false,
     ['decrypt'],
   );
@@ -1029,13 +1231,13 @@ export async function decryptShareMetadata(
     typeof meta.name !== 'string' ||
     typeof meta.mime !== 'string' ||
     typeof meta.nodeId !== 'string' ||
-    meta.nodeId.length === 0 ||
+    !UUID_RE.test(meta.nodeId) ||
     !Number.isSafeInteger(meta.size) ||
     meta.size < 0 ||
     !Number.isSafeInteger(meta.chunkCount) ||
     meta.chunkCount < 0 ||
-    (meta.plainChunkSize !== undefined &&
-      (!Number.isSafeInteger(meta.plainChunkSize) || meta.plainChunkSize <= 0))
+    (meta.plainChunkSize !== undefined && meta.plainChunkSize !== PLAIN_CHUNK_SIZE) ||
+    meta.chunkCount !== chunkCountForSize(meta.size)
   ) {
     throw new CryptoError('Decrypted share metadata has an unexpected shape.');
   }

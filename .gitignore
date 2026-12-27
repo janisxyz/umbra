@@ -20,10 +20,18 @@ data/
 *.sqlite3
 
 # ---- Secrets / local config ----
+# NOTE: ./Caddyfile is intentionally NOT ignored anymore — the shipped
+# template contains no secrets (placeholder domain only), and the
+# hardened TLS settings in it should be reviewed in version control.
+# If you put credentials in a local Caddyfile variant, ignore that
+# file by name instead of committing it.
 .env
 .env.*
 !.env.example
-Caddyfile
+secrets/
+*.pem
+*.key
+!*.pub
 
 # ---- Backups ----
 umbra-backup-*.tar.gz
@@ -40,3 +48,10 @@ Thumbs.db
 # ---- Misc build/test output ----
 coverage/
 *.log
+
+# ---- Supply-chain artifacts (generated per release; see
+# docs/SUPPLY_CHAIN.md — publish them with the release, don't commit) ----
+sbom/
+*.sbom.json
+*.cdx.json
+release-artifacts/

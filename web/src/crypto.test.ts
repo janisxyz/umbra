@@ -17,8 +17,14 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import {
+  AES_KEY_BITS,
   CHUNK_OVERHEAD_BYTES,
+  PBKDF2_HASH,
+  SHARE_PASSWORD_WRAP_BYTES,
+  WRAPPED_KEY_BYTES,
+  assertCanonicalBase64,
   assertChunkLengths,
+  assertPinnedCryptoParams,
   CryptoError,
   IV_BYTES,
   KEY_BYTES,
@@ -61,6 +67,8 @@ import {
   unwrapSharePayloadWithPassword,
   uuid,
   validateChunkManifest,
+  validateSalt,
+  validateSaltPair,
   wrapFileKey,
   wrapMasterKeyForRecovery,
   wrapSharePayloadWithPassword,
@@ -147,7 +155,11 @@ beforeAll(async () => {
 describe('contract constants', () => {
   it('pins KDF and chunk parameters (weakening them must fail loudly)', () => {
     expect(PBKDF2_ITERATIONS).toBe(600_000);
+    expect(PBKDF2_HASH).toBe('SHA-256');
+    expect(AES_KEY_BITS).toBe(256);
     expect(SALT_BYTES).toBe(16);
+    expect(WRAPPED_KEY_BYTES).toBe(40);
+    expect(SHARE_PASSWORD_WRAP_BYTES).toBe(16 + 12 + 64 + 16);
     expect(IV_BYTES).toBe(12);
     expect(KEY_BYTES).toBe(32);
     expect(PLAIN_CHUNK_SIZE).toBe(4 * 1024 * 1024);
@@ -740,5 +752,201 @@ describe('password normalization', () => {
     await expect(deriveVerifier('x'.repeat(1025), AUTH_SALT)).rejects.toThrow(
       CryptoError,
     );
+  });
+});
+
+describe('parameter pinning / server downgrade rejection', () => {
+  it('assertPinnedCryptoParams accepts ordinary and matching responses', () => {
+    // Normal protocol responses carry no crypto parameters at all.
+    expect(() =>
+      assertPinnedCryptoParams({ authSalt: AUTH_SALT, masterSalt: MASTER_SALT }),
+    ).not.toThrow();
+    expect(() =>
+      assertPinnedCryptoParams({ ok: true, version: '0.1.0' }),
+    ).not.toThrow();
+    expect(() =>
+      assertPinnedCryptoParams({
+        nodes: [{ id: NODE_ID, cipherBytes: 123, updatedAt: '2026-12-27T21:00:00Z' }],
+      }),
+    ).not.toThrow();
+    // An opaque file hash is not a KDF parameter.
+    expect(() =>
+      assertPinnedCryptoParams({ details: { hash: 'a94a8fe5ccb19ba61c4c0873d391e987' } }),
+    ).not.toThrow();
+    // Matching values are tolerated (but never used for derivation).
+    expect(() =>
+      assertPinnedCryptoParams({
+        kdf: 'PBKDF2-HMAC-SHA-256',
+        iterations: 600_000,
+        kdfHash: 'SHA-256',
+        keyLength: 256,
+        saltBytes: 16,
+        ivBytes: 12,
+        plainChunkSize: PLAIN_CHUNK_SIZE,
+        cryptoVersion: 1,
+      }),
+    ).not.toThrow();
+  });
+
+  it('assertPinnedCryptoParams rejects downgraded parameters anywhere', () => {
+    const downgrades: unknown[] = [
+      { iterations: 1 },
+      { iterations: 599_999 },
+      { iterations: '600000' }, // wrong type is still a mismatch
+      { pbkdf2Iterations: 1000 },
+      { kdfParams: { iterations: 1000, hash: 'SHA-256' } }, // nested
+      { nodes: [{ kdf_iterations: 10 }] }, // snake_case, in an array
+      { kdf: 'argon2id' },
+      { kdfAlgorithm: 'scrypt' },
+      { kdfHash: 'SHA-1' },
+      { hash: 'SHA-1' },
+      { hashAlgorithm: 'md5' },
+      { keyLength: 128 },
+      { derivedKeyBits: 128 },
+      { saltBytes: 4 },
+      { saltLength: 8 },
+      { ivBytes: 8 },
+      { plainChunkSize: 1024 * 1024 },
+      { cryptoVersion: 2 },
+      { algorithm: 'AES-128-GCM' },
+      { algorithm: 'PBKDF2-HMAC-SHA-1' },
+    ];
+    for (const body of downgrades) {
+      expect(() => assertPinnedCryptoParams(body), JSON.stringify(body)).toThrow(
+        CryptoError,
+      );
+    }
+  });
+
+  it('salts must be exactly 16 canonical base64 bytes', () => {
+    expect(validateSalt(AUTH_SALT)).toBe(AUTH_SALT);
+    // Short, oversized, missing padding, non-canonical pad bits, junk.
+    expect(() => validateSalt(toBase64(new Uint8Array(8)))).toThrow(CryptoError);
+    expect(() => validateSalt(toBase64(new Uint8Array(32)))).toThrow(CryptoError);
+    expect(() => validateSalt(AUTH_SALT.replace(/=+$/, ''))).toThrow(CryptoError);
+    const zeroSalt = toBase64(new Uint8Array(SALT_BYTES)); // ends "AA=="
+    expect(zeroSalt.endsWith('AA==')).toBe(true);
+    expect(() => validateSalt(`${zeroSalt.slice(0, -4)}AB==`)).toThrow(CryptoError);
+    expect(() => validateSalt('!!!')).toThrow(CryptoError);
+    expect(() => validateSalt(42)).toThrow(CryptoError);
+    expect(() => validateSalt(null)).toThrow(CryptoError);
+  });
+
+  it('auth and master salts must differ (client-side rejection)', async () => {
+    expect(validateSaltPair(AUTH_SALT, MASTER_SALT)).toEqual({
+      authSalt: AUTH_SALT,
+      masterSalt: MASTER_SALT,
+    });
+    expect(() => validateSaltPair(AUTH_SALT, AUTH_SALT)).toThrow(CryptoError);
+    // deriveKeys refuses before deriving, even though domain separation
+    // would keep the outputs distinct.
+    await expect(deriveKeys(PASSWORD, AUTH_SALT, AUTH_SALT)).rejects.toThrow(
+      CryptoError,
+    );
+  });
+
+  it('derivations reject oversized / non-canonical server salts', async () => {
+    const oversized = toBase64(new Uint8Array(64));
+    await expect(deriveVerifier(PASSWORD, oversized)).rejects.toThrow(CryptoError);
+    await expect(deriveMasterKey(PASSWORD, oversized)).rejects.toThrow(CryptoError);
+    await expect(
+      deriveVerifier(PASSWORD, AUTH_SALT.replace(/=+$/, '')),
+    ).rejects.toThrow(CryptoError);
+    const recovery = await generateRecoveryKey();
+    await expect(
+      deriveRecoveryVerifier(recovery.display, toBase64(new Uint8Array(8))),
+    ).rejects.toThrow(CryptoError);
+    await expect(deriveRecoveryVerifier(recovery.display, oversized)).rejects.toThrow(
+      CryptoError,
+    );
+  });
+
+  it('assertCanonicalBase64 pins exact lengths and canonical form', () => {
+    const wrap = toBase64(new Uint8Array(WRAPPED_KEY_BYTES));
+    expect(assertCanonicalBase64(wrap, WRAPPED_KEY_BYTES, 'wrap')).toBe(wrap);
+    expect(() =>
+      assertCanonicalBase64(toBase64(new Uint8Array(32)), WRAPPED_KEY_BYTES, 'wrap'),
+    ).toThrow(CryptoError);
+    expect(() =>
+      assertCanonicalBase64(wrap.replace(/=+$/, ''), WRAPPED_KEY_BYTES, 'wrap'),
+    ).toThrow(CryptoError);
+  });
+
+  it('wrapped keys of the wrong length are rejected before unwrap', async () => {
+    await expect(
+      unwrapFileKey(masterKey, toBase64(new Uint8Array(32))),
+    ).rejects.toThrow(CryptoError);
+    const recovery = await generateRecoveryKey();
+    await expect(
+      unwrapMasterKeyWithRecovery(recovery.key, toBase64(new Uint8Array(39))),
+    ).rejects.toThrow(CryptoError);
+  });
+
+  it('share password wrap must be the exact pinned length', async () => {
+    const payload = await encodeSharePayload(
+      await createFileKey(),
+      await createShareMetaKey(),
+    );
+    const stored = await wrapSharePayloadWithPassword(payload, 'share password 123');
+    const raw = fromBase64(stored);
+    expect(raw).toHaveLength(SHARE_PASSWORD_WRAP_BYTES);
+    // One byte appended or removed: refused before deriving.
+    const padded = new Uint8Array(raw.byteLength + 1);
+    padded.set(raw);
+    await expect(
+      unwrapSharePayloadWithPassword(toBase64(padded), 'share password 123'),
+    ).rejects.toThrow(CryptoError);
+    await expect(
+      unwrapSharePayloadWithPassword(
+        toBase64(raw.subarray(0, raw.byteLength - 1)),
+        'share password 123',
+      ),
+    ).rejects.toThrow(CryptoError);
+  }, 60_000);
+
+  it('metadata with unpinned chunk size or inconsistent counts is rejected', async () => {
+    for (const bad of [
+      { ...META, plainChunkSize: 1024 * 1024 },
+      { ...META, chunkCount: 1 }, // size says 2
+      { ...META, chunkCount: 3 },
+      { ...META, size: -1 },
+      { ...META, parentId: 'root' },
+      { ...META, modifiedAt: 'not a date' },
+    ]) {
+      const encrypted = await encryptMetadata(masterKey, NODE_ID, bad);
+      await expect(decryptMetadata(masterKey, NODE_ID, encrypted)).rejects.toThrow(
+        CryptoError,
+      );
+    }
+  });
+
+  it('share metadata with unpinned chunk size or counts is rejected', async () => {
+    const shareMetaKey = await createShareMetaKey();
+    for (const bad of [
+      { ...SHARE_META, plainChunkSize: 1024 },
+      { ...SHARE_META, chunkCount: 1 },
+      { ...SHARE_META, nodeId: 'not-a-uuid' },
+    ]) {
+      const encrypted = await encryptShareMetadata(shareMetaKey, bad);
+      await expect(decryptShareMetadata(shareMetaKey, encrypted)).rejects.toThrow(
+        CryptoError,
+      );
+    }
+  });
+
+  it('non-canonical metadata IV/ciphertext encodings are rejected', async () => {
+    const encrypted = await encryptMetadata(masterKey, NODE_ID, META);
+    await expect(
+      decryptMetadata(masterKey, NODE_ID, {
+        metaIv: `${encrypted.metaIv}=`, // spurious padding: non-canonical
+        metaCt: encrypted.metaCt,
+      }),
+    ).rejects.toThrow(CryptoError);
+    await expect(
+      decryptMetadata(masterKey, NODE_ID, {
+        metaIv: encrypted.metaIv,
+        metaCt: `${encrypted.metaCt}=`,
+      }),
+    ).rejects.toThrow(CryptoError);
   });
 });

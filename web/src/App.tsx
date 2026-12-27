@@ -1,5 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, ApiError } from './api';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react';
+import { api, ApiError, setStepUpPromptHandler, type StepUpPrompt } from './api';
 import {
   PLAIN_CHUNK_SIZE,
   assertChunkLengths,
@@ -34,7 +41,7 @@ import { PublicSharePage } from './components/PublicSharePage';
 import { SettingsPage } from './components/SettingsPage';
 import { SharesPage } from './components/SharesPage';
 import { TransferPanel } from './components/TransferPanel';
-import { Banner, LoadingCenter } from './components/ui';
+import { Banner, LoadingCenter, Modal, PasswordField } from './components/ui';
 import {
   IconActivity,
   IconCheck,
@@ -114,6 +121,156 @@ function isRetryable(err: unknown): boolean {
     return err.status === 0 || err.status === 429 || err.status >= 500;
   }
   return true;
+}
+
+// ------------------------------------------------------- step-up prompts
+//
+// Sensitive account changes (TOTP setup/disable, password change with
+// TOTP on) need fresh proof beyond the session cookie. api.ts asks the
+// registered handler for the password or TOTP code; this host renders
+// that request as a modal in the app's design and resolves with the
+// entered value, or null when the user cancels. Prompts queue, so a
+// re-prompt after a rejected password/code simply replaces the modal
+// with the error shown.
+
+interface PendingStepUpPrompt {
+  id: number;
+  prompt: StepUpPrompt;
+  resolve: (value: string | null) => void;
+}
+
+function StepUpPromptModal({
+  prompt,
+  onSettle,
+}: {
+  prompt: StepUpPrompt;
+  onSettle: (value: string | null) => void;
+}) {
+  const [value, setValue] = useState('');
+  const [fieldError, setFieldError] = useState<string | null>(null);
+  const error = fieldError ?? prompt.error ?? null;
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    if (prompt.kind === 'password') {
+      if (!value) {
+        setFieldError('Enter your password to continue.');
+        return;
+      }
+      onSettle(value);
+      return;
+    }
+    const code = value.replace(/\s/g, '');
+    if (!/^\d{6}$/.test(code)) {
+      setFieldError('Enter the 6-digit code from your authenticator app.');
+      return;
+    }
+    onSettle(code);
+  }
+
+  return (
+    <Modal
+      title={prompt.title}
+      onClose={() => onSettle(null)}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={() => onSettle(null)}>
+            Cancel
+          </button>
+          <button type="submit" form="step-up-form" className="btn btn-primary">
+            {prompt.confirmLabel}
+          </button>
+        </>
+      }
+    >
+      <form id="step-up-form" onSubmit={submit} className="stack">
+        <p className="muted" style={{ margin: 0, fontSize: 14.5 }}>
+          {prompt.message}
+        </p>
+        {prompt.kind === 'password' ? (
+          <PasswordField
+            id="step-up-password"
+            label="Password"
+            value={value}
+            onChange={(next) => {
+              setValue(next);
+              setFieldError(null);
+            }}
+            autoComplete="current-password"
+            error={error ?? undefined}
+            autoFocus
+          />
+        ) : (
+          <div className="field">
+            <label className="label" htmlFor="step-up-totp-code">
+              Code from your app
+            </label>
+            <input
+              id="step-up-totp-code"
+              className={`input mono${error ? ' invalid' : ''}`}
+              style={{ fontSize: 19, letterSpacing: '0.35em', textAlign: 'center' }}
+              value={value}
+              onChange={(e) => {
+                setValue(e.target.value.replace(/[^\d]/g, '').slice(0, 6));
+                setFieldError(null);
+              }}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              placeholder="000000"
+              aria-invalid={error ? true : undefined}
+              autoFocus
+            />
+            {error && <span className="field-error">{error}</span>}
+          </div>
+        )}
+      </form>
+    </Modal>
+  );
+}
+
+function StepUpPromptHost() {
+  const [current, setCurrent] = useState<PendingStepUpPrompt | null>(null);
+  const currentRef = useRef<PendingStepUpPrompt | null>(null);
+  const queueRef = useRef<PendingStepUpPrompt[]>([]);
+  const nextId = useRef(0);
+
+  useEffect(() => {
+    setStepUpPromptHandler(
+      (prompt) =>
+        new Promise<string | null>((resolve) => {
+          nextId.current += 1;
+          const pending: PendingStepUpPrompt = { id: nextId.current, prompt, resolve };
+          if (currentRef.current) {
+            queueRef.current.push(pending);
+          } else {
+            currentRef.current = pending;
+            setCurrent(pending);
+          }
+        }),
+    );
+    return () => {
+      setStepUpPromptHandler(null);
+      // Never leave an api call waiting on a prompt that is gone.
+      currentRef.current?.resolve(null);
+      currentRef.current = null;
+      for (const pending of queueRef.current) pending.resolve(null);
+      queueRef.current = [];
+    };
+  }, []);
+
+  const settle = useCallback((value: string | null) => {
+    const pending = currentRef.current;
+    if (!pending) return;
+    pending.resolve(value);
+    const next = queueRef.current.shift() ?? null;
+    currentRef.current = next;
+    setCurrent(next);
+  }, []);
+
+  if (!current) return null;
+  return (
+    <StepUpPromptModal key={current.id} prompt={current.prompt} onSettle={settle} />
+  );
 }
 
 // ------------------------------------------------------------------------ app
@@ -1050,6 +1207,7 @@ export default function App() {
         onDismiss={dismissTransfer}
         onClearFinished={clearFinishedTransfers}
       />
+      <StepUpPromptHost />
       {toastStack}
     </AppContext.Provider>
   );

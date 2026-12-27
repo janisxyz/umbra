@@ -4,8 +4,16 @@
 #   3. runtime : slim Debian, non-root, binary + static assets only
 #
 # Build:  docker build -t umbra .
-# Run:    docker compose up -d        (see docker-compose.yml)
-#    or:  docker run -d -p 8080:8080 -v umbra-data:/data umbra
+# Run:    docker compose --profile local up -d   (localhost only)
+#         docker compose --profile tls up -d     (production, via Caddy)
+#    or:  docker run -d -p 127.0.0.1:8080:8080 -v umbra-data:/data umbra
+#
+# Supply chain (see docs/SUPPLY_CHAIN.md): both dependency sets are
+# installed from committed lockfiles only (`npm ci`, `cargo --locked`);
+# a missing/stale lockfile fails the build instead of silently resolving
+# fresh versions. Base images are floating minor tags by default —
+# pin them by digest for release builds as documented there, and let
+# Dependabot propose the bumps.
 
 # ---------------------------------------------------------------- web ----
 FROM node:22-bookworm-slim AS web
@@ -13,10 +21,16 @@ WORKDIR /build/web
 
 # Install dependencies first so this layer is cached until the manifest
 # or lockfile changes.
-COPY web/package.json web/package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+# Lockfile is required (no `*` glob, no `npm install` fallback):
+# fail closed rather than build against unreviewed resolved versions.
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
 
 COPY web/ ./
+# SOURCE_DATE_EPOCH (pass --build-arg SOURCE_DATE_EPOCH=$(git log -1
+# --format=%ct)) keeps any timestamp the toolchain embeds reproducible.
+ARG SOURCE_DATE_EPOCH
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 RUN npm run build
 
 # ------------------------------------------------------------- server ----
@@ -31,7 +45,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY server/ ./
-RUN cargo build --release --bin umbra-server \
+# --locked: build exactly the committed Cargo.lock; error if it would
+# need to change. (Not --frozen: crates still have to be fetched.)
+RUN cargo build --release --locked --bin umbra-server \
     && strip target/release/umbra-server
 
 # ------------------------------------------------------------ runtime ----
@@ -48,16 +64,30 @@ RUN apt-get update \
     && mkdir -p /app/web /data \
     && chown -R umbra:umbra /app /data
 
+# Binary and assets stay root-owned and world-readable: the runtime
+# user can execute/serve them but cannot modify what it serves, even
+# combined with the read-only root filesystem in docker-compose.yml.
 COPY --from=server /build/server/target/release/umbra-server /usr/local/bin/umbra-server
 COPY --from=web /build/web/dist /app/web/dist
 
+LABEL org.opencontainers.image.title="Umbra" \
+      org.opencontainers.image.description="Zero-knowledge, self-hosted file hosting" \
+      org.opencontainers.image.licenses="MIT"
+
 WORKDIR /app
-USER umbra
+# Numeric UID:GID so orchestrators can verify non-root without
+# resolving names inside the image.
+USER 10001:10001
+STOPSIGNAL SIGTERM
 
 # Inside the container the server must listen on all interfaces; publish
 # the port (or front it with a TLS proxy) at the Compose/host level.
-# UMBRA_COOKIE_SECURE stays 0 here so plain-HTTP localhost use works out
-# of the box — set it to 1 when serving behind TLS (see README).
+# These defaults are for plain-HTTP *localhost* use only:
+# UMBRA_COOKIE_SECURE=0 and no UMBRA_ENV=production. The production
+# Compose profile (docker-compose.yml, `--profile tls`) overrides with
+# UMBRA_ENV=production, UMBRA_COOKIE_SECURE=1 and
+# UMBRA_BEHIND_TLS_PROXY=1, and publishes no app port at all. Never
+# expose this image's port directly to a network with these defaults.
 ENV UMBRA_BIND=0.0.0.0:8080 \
     UMBRA_DATA_DIR=/data \
     UMBRA_DB=/data/umbra.db \

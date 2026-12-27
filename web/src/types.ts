@@ -173,6 +173,13 @@ export interface ChangePasswordRequest {
   newVerifier: string;
   rewrapped: RewrappedNode[];
   /**
+   * Current TOTP code. Required by the server when two-factor
+   * authentication is enabled; without a valid code it answers 401
+   * `totp_required` / `totp_invalid` and changes nothing. Omit when
+   * TOTP is off.
+   */
+  totp?: string;
+  /**
    * Master key re-wrapped under the (existing or newly generated) recovery
    * key. Omit or null to clear any stored recovery wrap — the old wrap is
    * useless after a password change because it wraps the old master key.
@@ -235,6 +242,24 @@ export interface RecoveryResetRequest {
 
 export interface RecoveryResetResponse {
   user: User;
+}
+
+/**
+ * POST /api/me/totp/setup body: step-up proof of the current password.
+ * `verifier` is the current auth verifier, derived from the password and
+ * the login/start auth salt exactly like login (never the password).
+ */
+export interface TotpSetupRequest {
+  verifier: string;
+}
+
+/**
+ * DELETE /api/me/totp body: step-up proof of both factors — the current
+ * auth verifier plus a current TOTP code.
+ */
+export interface TotpDisableRequest {
+  verifier: string;
+  totp: string;
 }
 
 export interface TotpSetupResponse {

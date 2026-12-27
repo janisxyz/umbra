@@ -26,6 +26,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha384};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -119,6 +120,7 @@ struct Opts {
     cookies: bool,
     csrf: Csrf,
     cookie_header: Option<String>,
+    extra_headers: Vec<(&'static str, &'static str)>,
 }
 
 impl Default for Opts {
@@ -127,6 +129,7 @@ impl Default for Opts {
             cookies: true,
             csrf: Csrf::Auto,
             cookie_header: None,
+            extra_headers: Vec::new(),
         }
     }
 }
@@ -186,6 +189,9 @@ impl Client {
         if let Some(cookie) = &cookie_header {
             request.push_str(&format!("Cookie: {cookie}\r\n"));
         }
+        for (name, value) in &opts.extra_headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
         if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
             match opts.csrf {
                 Csrf::Auto => {
@@ -222,6 +228,22 @@ impl Client {
     async fn get(&mut self, path: &str) -> Resp {
         self.raw_req("GET", path, None, Opts::default()).await
     }
+    async fn get_with_headers(
+        &mut self,
+        path: &str,
+        extra_headers: Vec<(&'static str, &'static str)>,
+    ) -> Resp {
+        self.raw_req(
+            "GET",
+            path,
+            None,
+            Opts {
+                extra_headers,
+                ..Opts::default()
+            },
+        )
+        .await
+    }
     async fn post_json(&mut self, path: &str, body: Value) -> Resp {
         self.raw_req("POST", path, Some(ReqBody::Json(body)), Opts::default())
             .await
@@ -256,6 +278,7 @@ impl Client {
                 cookies: false,
                 csrf: Csrf::Omit,
                 cookie_header: None,
+                extra_headers: Vec::new(),
             },
         )
         .await
@@ -338,13 +361,28 @@ impl TestApp {
     }
 
     async fn with_options(quota_bytes: u64, allow_register: bool) -> Self {
+        Self::start_inner(quota_bytes, allow_register, |_, _| {}).await
+    }
+
+    /// Start with a mutated config (production flags, a real web dir…).
+    /// The closure runs before `AppState::new`, so startup-computed
+    /// state (the integrity manifest) sees the mutated config.
+    async fn with_config(mutate: impl FnOnce(&mut Config, &PathBuf)) -> Self {
+        Self::start_inner(10 * 1024 * 1024 * 1024, true, mutate).await
+    }
+
+    async fn start_inner(
+        quota_bytes: u64,
+        allow_register: bool,
+        mutate: impl FnOnce(&mut Config, &PathBuf),
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "umbra-api-test-{}-{}",
             std::process::id(),
             db::new_id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let config = Config {
+        let mut config = Config {
             bind: "127.0.0.1:0".parse().unwrap(),
             data_dir: dir.clone(),
             db_path: dir.join("umbra.db"),
@@ -353,9 +391,12 @@ impl TestApp {
             storage: StorageKind::Local,
             s3: None,
             cookie_secure: false,
+            production: false,
+            behind_tls_proxy: false,
             web_dir: dir.join("no-such-web-dir"),
             web_dir_explicit: true,
         };
+        mutate(&mut config, &dir);
         let db = Arc::new(Db::open_in_memory().unwrap());
         let storage = ObjectStorage::local(dir.join("chunks")).unwrap();
         let state = AppState::new(db.clone(), Arc::new(config), Arc::new(storage));
@@ -525,6 +566,253 @@ async fn health_security_headers_and_unknown_api_paths() {
     assert_eq!(malformed.error_code(), "bad_request");
 }
 
+
+/// The full security-header set must be present on every response kind.
+/// `production` additionally requires preload-ready HSTS and CSP
+/// `upgrade-insecure-requests`; outside it both must be absent.
+fn assert_security_headers(resp: &Resp, production: bool) {
+    let csp = resp.header("content-security-policy").unwrap_or_default();
+    for directive in [
+        "default-src 'self'",
+        "script-src 'self'",
+        "script-src-attr 'none'",
+        "style-src 'self'",
+        "style-src-attr 'unsafe-inline'",
+        "img-src 'self' data: blob:",
+        "connect-src 'self'",
+        "font-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "frame-ancestors 'none'",
+        "form-action 'self'",
+        "worker-src 'none'",
+        "manifest-src 'self'",
+    ] {
+        assert!(csp.contains(directive), "CSP missing {directive}: {csp}");
+    }
+    // The blanket inline-style allowance is gone; only attributes remain.
+    assert!(!csp.contains("style-src 'self' 'unsafe-inline'"), "CSP: {csp}");
+    assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(resp.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(resp.header("x-frame-options"), Some("DENY"));
+    assert_eq!(
+        resp.header("cross-origin-opener-policy"),
+        Some("same-origin")
+    );
+    assert_eq!(
+        resp.header("cross-origin-embedder-policy"),
+        Some("require-corp")
+    );
+    assert_eq!(
+        resp.header("cross-origin-resource-policy"),
+        Some("same-origin")
+    );
+    assert_eq!(
+        resp.header("x-permitted-cross-domain-policies"),
+        Some("none")
+    );
+    let permissions = resp.header("permissions-policy").unwrap_or_default();
+    for feature in ["camera=()", "microphone=()", "geolocation=()", "payment=()", "usb=()"] {
+        assert!(permissions.contains(feature), "Permissions-Policy: {permissions}");
+    }
+    if production {
+        assert_eq!(
+            resp.header("strict-transport-security"),
+            Some("max-age=63072000; includeSubDomains; preload")
+        );
+        assert!(csp.contains("upgrade-insecure-requests"), "CSP: {csp}");
+    } else {
+        assert_eq!(resp.header("strict-transport-security"), None);
+        assert!(!csp.contains("upgrade-insecure-requests"), "CSP: {csp}");
+    }
+}
+
+#[tokio::test]
+async fn security_headers_cache_and_integrity_on_all_response_kinds() {
+    let index_html = "<!doctype html><html><body>umbra</body></html>";
+    let asset_js = "console.log('umbra');";
+    let app = TestApp::with_config(|config, dir| {
+        let web = dir.join("web-dist");
+        std::fs::create_dir_all(web.join("assets")).unwrap();
+        std::fs::write(web.join("index.html"), index_html).unwrap();
+        std::fs::write(web.join("assets/app-abc123.js"), asset_js).unwrap();
+        std::fs::write(web.join("theme-init.js"), "void 0;").unwrap();
+        config.web_dir = web;
+    })
+    .await;
+    let mut client = app.client();
+
+    // API success + API error.
+    let health = client.get("/api/health").await;
+    health.assert_status(200);
+    assert_security_headers(&health, false);
+    assert_eq!(health.header("cache-control"), Some("no-store"));
+    let missing = client.get("/api/definitely-not-a-route").await;
+    missing.assert_status(404);
+    assert_security_headers(&missing, false);
+    assert_eq!(missing.header("cache-control"), Some("no-store"));
+
+    // SPA shell and a share-page client route: HTML is never stored, so
+    // a redeploy's SRI hashes are picked up immediately.
+    for path in ["/", "/index.html", "/s/some-share-token"] {
+        let page = client.get(path).await;
+        page.assert_status(200);
+        assert_security_headers(&page, false);
+        assert_eq!(page.header("cache-control"), Some("no-store"), "{path}");
+        assert_eq!(page.body, index_html.as_bytes(), "{path}");
+    }
+
+    // Hashed asset immutable; unhashed static revalidates; missing
+    // asset is an error and therefore no-store, still with headers.
+    let asset = client.get("/assets/app-abc123.js").await;
+    asset.assert_status(200);
+    assert_security_headers(&asset, false);
+    assert_eq!(
+        asset.header("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
+    let theme = client.get("/theme-init.js").await;
+    theme.assert_status(200);
+    assert_eq!(theme.header("cache-control"), Some("no-cache"));
+    let gone = client.get("/assets/nope-000.js").await;
+    gone.assert_status(404);
+    assert_security_headers(&gone, false);
+    assert_eq!(gone.header("cache-control"), Some("no-store"));
+
+    // Integrity manifest: shape, exact SHA-384 of the served bytes.
+    let manifest = client.get("/.well-known/umbra-integrity.json").await;
+    manifest.assert_status(200);
+    assert_security_headers(&manifest, false);
+    assert_eq!(manifest.header("cache-control"), Some("no-store"));
+    let body = manifest.json();
+    assert_eq!(body["version"], json!(1));
+    assert_eq!(body["algorithm"], json!("sha384"));
+    let files = body["files"].as_object().expect("files object");
+    assert_eq!(files.len(), 3, "{body}");
+    for (path, contents) in [
+        ("/index.html", index_html),
+        ("/assets/app-abc123.js", asset_js),
+    ] {
+        let expected = format!("sha384-{}", B64.encode(Sha384::digest(contents)));
+        assert_eq!(files[path], json!(expected), "{path}");
+    }
+
+    // No frontend build: honest 404, still fully headered.
+    let bare = TestApp::start().await;
+    let mut bare_client = bare.client();
+    let absent = bare_client.get("/.well-known/umbra-integrity.json").await;
+    absent.assert_status(404);
+    assert_eq!(absent.error_code(), "not_found");
+    assert_security_headers(&absent, false);
+    assert_eq!(absent.header("cache-control"), Some("no-store"));
+}
+
+#[tokio::test]
+async fn production_hsts_and_plaintext_refusal() {
+    let app = TestApp::with_config(|config, _| {
+        config.production = true;
+        config.behind_tls_proxy = true;
+        config.cookie_secure = true;
+    })
+    .await;
+    let mut client = app.client();
+
+    // Declared TLS + https from the trusted proxy: HSTS preload-ready,
+    // CSP upgrade, Secure cookies.
+    let ok = client
+        .get_with_headers("/api/health", vec![("X-Forwarded-Proto", "https")])
+        .await;
+    ok.assert_status(200);
+    assert_security_headers(&ok, true);
+    assert!(
+        ok.set_cookies().iter().any(|c| c.contains("; Secure")),
+        "prod cookies must be Secure: {:?}",
+        ok.set_cookies()
+    );
+
+    // Plaintext reported by the trusted proxy is refused (426), with
+    // the full header set, via either forwarded header form.
+    for headers in [
+        vec![("X-Forwarded-Proto", "http")],
+        vec![("X-Forwarded-Proto", "http, https")],
+        vec![("Forwarded", "for=192.0.2.1;proto=http")],
+    ] {
+        let refused = client.get_with_headers("/api/health", headers).await;
+        refused.assert_status(426);
+        assert_eq!(refused.error_code(), "https_required");
+        assert_security_headers(&refused, true);
+        assert_eq!(refused.header("cache-control"), Some("no-store"));
+    }
+
+    // Absent header: allowed (direct health checks); the proxy is
+    // responsible for always setting/overwriting it.
+    let direct = client.get("/api/health").await;
+    direct.assert_status(200);
+    assert_security_headers(&direct, true);
+
+    // Without the proxy declaration the same header is spoofable and
+    // must be ignored entirely — no refusal, no HSTS.
+    let dev = TestApp::start().await;
+    let mut dev_client = dev.client();
+    let spoofed = dev_client
+        .get_with_headers("/api/health", vec![("X-Forwarded-Proto", "http")])
+        .await;
+    spoofed.assert_status(200);
+    assert_security_headers(&spoofed, false);
+}
+
+#[tokio::test]
+async fn logout_clears_site_data_cache() {
+    let app = TestApp::start().await;
+    let mut client = app.client();
+    let account = Account::new("logout-headers");
+    register(&mut client, &account).await;
+    let logout = client.post_json("/api/auth/logout", json!({})).await;
+    logout.assert_status(204);
+    assert_eq!(logout.header("clear-site-data"), Some("\"cache\""));
+    assert_security_headers(&logout, false);
+    assert_eq!(logout.header("cache-control"), Some("no-store"));
+}
+
+#[test]
+fn production_config_refusal() {
+    let base = Config {
+        bind: "127.0.0.1:8080".parse().unwrap(),
+        data_dir: PathBuf::from("./data"),
+        db_path: PathBuf::from("./data/umbra.db"),
+        quota_bytes: umbra_server::config::DEFAULT_QUOTA_BYTES,
+        allow_register: true,
+        storage: StorageKind::Local,
+        s3: None,
+        cookie_secure: false,
+        production: true,
+        behind_tls_proxy: false,
+        web_dir: PathBuf::from("web/dist"),
+        web_dir_explicit: false,
+    };
+    // Neither flag: error names both requirements.
+    let err = base.validate().unwrap_err().to_string();
+    assert!(err.contains("UMBRA_COOKIE_SECURE=1"), "{err}");
+    assert!(err.contains("UMBRA_BEHIND_TLS_PROXY=1"), "{err}");
+    // Only one flag is still a refusal.
+    let mut only_cookie = base.clone();
+    only_cookie.cookie_secure = true;
+    assert!(only_cookie.validate().is_err());
+    let mut only_proxy = base.clone();
+    only_proxy.behind_tls_proxy = true;
+    assert!(only_proxy.validate().is_err());
+    // Both flags: starts. Development defaults: starts.
+    let mut prod = base.clone();
+    prod.cookie_secure = true;
+    prod.behind_tls_proxy = true;
+    assert!(prod.validate().is_ok());
+    assert!(prod.tls_declared());
+    let mut dev = base;
+    dev.production = false;
+    assert!(dev.validate().is_ok());
+    assert!(!dev.tls_declared());
+}
+
 #[tokio::test]
 async fn register_login_logout_flow() {
     let app = TestApp::start().await;
@@ -669,6 +957,7 @@ async fn register_login_logout_flow() {
                 cookies: false,
                 csrf: Csrf::Omit,
                 cookie_header: Some(format!("umbra_session={session_token}")),
+                extra_headers: Vec::new(),
             },
         )
         .await;
@@ -708,6 +997,7 @@ async fn unauthenticated_requests_and_csrf() {
                 cookies: false,
                 csrf: Csrf::Omit,
                 cookie_header: Some("umbra_session=not-a-real-token".to_string()),
+                extra_headers: Vec::new(),
             },
         )
         .await;
@@ -730,6 +1020,7 @@ async fn unauthenticated_requests_and_csrf() {
                     cookies: true,
                     csrf,
                     cookie_header: None,
+                    extra_headers: Vec::new(),
                 },
             )
             .await;
@@ -1212,7 +1503,18 @@ async fn totp_lifecycle() {
         .await
         .assert_status(409);
 
-    let setup = client.post_json("/api/me/totp/setup", json!({})).await;
+    // Setup without the current verifier is rejected: a session alone
+    // must not mint a pending second factor.
+    client
+        .post_json("/api/me/totp/setup", json!({}))
+        .await
+        .assert_status(401);
+    let setup = client
+        .post_json(
+            "/api/me/totp/setup",
+            json!({ "verifier": account.verifier }),
+        )
+        .await;
     setup.assert_status(200);
     let secret = setup.json()["secret"].as_str().unwrap().to_string();
     assert_eq!(secret.len(), 32, "160-bit base32 secret");
@@ -1233,7 +1535,9 @@ async fn totp_lifecycle() {
     let me = client.get("/api/me").await;
     assert_eq!(me.json()["totpEnabled"], json!(false));
 
-    let code = totp::code_at(&secret, db::now_unix()).unwrap();
+    // Previous-step code: valid now, and leaves the current/next-step
+    // codes unburned for the login/disable below (replay guard).
+    let code = totp::code_at(&secret, db::now_unix() - 30).unwrap();
     client
         .post_json("/api/me/totp/confirm", json!({ "code": code }))
         .await
@@ -1243,7 +1547,10 @@ async fn totp_lifecycle() {
 
     // An enabled factor cannot be silently replaced via setup.
     client
-        .post_json("/api/me/totp/setup", json!({}))
+        .post_json(
+            "/api/me/totp/setup",
+            json!({ "verifier": account.verifier }),
+        )
         .await
         .assert_status(409);
 
@@ -1277,13 +1584,23 @@ async fn totp_lifecycle() {
         .await
         .assert_status(200);
 
-    // Disabling requires the verifier, not just a session.
+    // Disabling requires verifier AND a valid code, not just a session
+    // (and not just session+password: no downgrade by omission).
     client
         .delete_json("/api/me/totp", json!({ "verifier": b64_bytes(32) }))
         .await
         .assert_status(401);
-    client
+    let no_code = client
         .delete_json("/api/me/totp", json!({ "verifier": account.verifier }))
+        .await;
+    no_code.assert_status(401);
+    assert_eq!(no_code.error_code(), "totp_required");
+    let code = totp::code_at(&secret, db::now_unix() + 30).unwrap();
+    client
+        .delete_json(
+            "/api/me/totp",
+            json!({ "verifier": account.verifier, "totp": code }),
+        )
         .await
         .assert_status(204);
     let me = client.get("/api/me").await;
@@ -1295,6 +1612,259 @@ async fn totp_lifecycle() {
         .post_json("/api/auth/login", account.login_body())
         .await
         .assert_status(200);
+}
+
+
+/// Enable TOTP for `account` on `client`, confirming with the
+/// previous-step code so current/next-step codes stay unburned.
+/// Returns the secret.
+async fn enable_totp(client: &mut Client, account: &Account) -> String {
+    let setup = client
+        .post_json(
+            "/api/me/totp/setup",
+            json!({ "verifier": account.verifier }),
+        )
+        .await;
+    setup.assert_status(200);
+    let secret = setup.json()["secret"].as_str().unwrap().to_string();
+    let code = totp::code_at(&secret, db::now_unix() - 30).unwrap();
+    client
+        .post_json("/api/me/totp/confirm", json!({ "code": code }))
+        .await
+        .assert_status(204);
+    secret
+}
+
+#[tokio::test]
+async fn totp_required_for_password_change_and_disable_and_sessions_rotate() {
+    let app = TestApp::start().await;
+    let mut client = app.client();
+    let account = Account::new("alice");
+    register(&mut client, &account).await;
+
+    // A second live session; enabling TOTP must revoke it and rotate ours.
+    let mut other = app.client();
+    other
+        .post_json("/api/auth/login", account.login_body())
+        .await
+        .assert_status(200);
+    let old_token = client.cookies[auth::SESSION_COOKIE].clone();
+    let secret = enable_totp(&mut client, &account).await;
+    assert_ne!(
+        client.cookies[auth::SESSION_COOKIE], old_token,
+        "TOTP enable rotates the session token"
+    );
+    other.get("/api/me").await.assert_status(401);
+    // The pre-rotation token is dead even presented directly.
+    let mut stale = app.client();
+    stale
+        .raw_req(
+            "GET",
+            "/api/me",
+            None,
+            Opts {
+                cookies: false,
+                csrf: Csrf::Omit,
+                cookie_header: Some(format!("{}={old_token}", auth::SESSION_COOKIE)),
+                extra_headers: Vec::new(),
+            },
+        )
+        .await
+        .assert_status(401);
+    client.get("/api/me").await.assert_status(200);
+
+    // Disable without a code: rejected, factor stays enabled.
+    let no_code = client
+        .delete_json("/api/me/totp", json!({ "verifier": account.verifier }))
+        .await;
+    no_code.assert_status(401);
+    assert_eq!(no_code.error_code(), "totp_required");
+    assert_eq!(client.get("/api/me").await.json()["totpEnabled"], json!(true));
+
+    // Fresh login with the current-step code (second session again).
+    let mut other2 = app.client();
+    let code = totp::code_at(&secret, db::now_unix()).unwrap();
+    other2
+        .post_json(
+            "/api/auth/login",
+            json!({
+                "username": account.username,
+                "verifier": account.verifier,
+                "totpCode": code,
+            }),
+        )
+        .await
+        .assert_status(200);
+
+    // Password change without a code: rejected, nothing changes.
+    let new_account = Account::new("alice");
+    let change = |totp_code: Option<String>| {
+        let mut body = json!({
+            "currentVerifier": account.verifier,
+            "newAuthSalt": new_account.auth_salt,
+            "newMasterSalt": new_account.master_salt,
+            "newVerifier": new_account.verifier,
+            "rewrapped": [],
+        });
+        if let Some(code) = totp_code {
+            body["totpCode"] = json!(code);
+        }
+        body
+    };
+    let rejected = client.post_json("/api/me/password", change(None)).await;
+    rejected.assert_status(401);
+    assert_eq!(rejected.error_code(), "totp_required");
+
+    // With the next-step code it succeeds, rotates our session again,
+    // and revokes the other session.
+    let before = client.cookies[auth::SESSION_COOKIE].clone();
+    let code = totp::code_at(&secret, db::now_unix() + 30).unwrap();
+    let changed = client
+        .post_json("/api/me/password", change(Some(code)))
+        .await;
+    changed.assert_status(204);
+    assert!(
+        changed
+            .set_cookies()
+            .iter()
+            .any(|c| c.starts_with(&format!("{}=", auth::SESSION_COOKIE))),
+        "password change sets a fresh session cookie"
+    );
+    assert_ne!(client.cookies[auth::SESSION_COOKIE], before);
+    client.get("/api/me").await.assert_status(200);
+    other2.get("/api/me").await.assert_status(401);
+    let start = client
+        .anon(
+            "POST",
+            "/api/auth/login/start",
+            Some(json!({ "username": "alice" })),
+        )
+        .await;
+    assert_eq!(start.json()["authSalt"], json!(new_account.auth_salt));
+}
+
+#[tokio::test]
+async fn totp_codes_cannot_be_replayed() {
+    let app = TestApp::start().await;
+    let mut client = app.client();
+    let account = Account::new("alice");
+    register(&mut client, &account).await;
+    let secret = enable_totp(&mut client, &account).await;
+
+    // The confirm code (previous step) is burned: login with it fails
+    // even though it is still inside its validity window.
+    let confirm_code = totp::code_at(&secret, db::now_unix() - 30).unwrap();
+    let mut fresh = app.client();
+    let replay = fresh
+        .post_json(
+            "/api/auth/login",
+            json!({
+                "username": account.username,
+                "verifier": account.verifier,
+                "totp": confirm_code,
+            }),
+        )
+        .await;
+    replay.assert_status(401);
+    assert_eq!(replay.error_code(), "totp_invalid");
+
+    // Current-step code works exactly once.
+    let code = totp::code_at(&secret, db::now_unix()).unwrap();
+    fresh
+        .post_json(
+            "/api/auth/login",
+            json!({
+                "username": account.username,
+                "verifier": account.verifier,
+                "totp": code,
+            }),
+        )
+        .await
+        .assert_status(200);
+    let mut fresh2 = app.client();
+    let replay = fresh2
+        .post_json(
+            "/api/auth/login",
+            json!({
+                "username": account.username,
+                "verifier": account.verifier,
+                "totp": code,
+            }),
+        )
+        .await;
+    replay.assert_status(401);
+    assert_eq!(replay.error_code(), "totp_invalid");
+}
+
+#[tokio::test]
+async fn recovery_wrap_and_rewrapped_key_lengths_are_pinned() {
+    let app = TestApp::start().await;
+    let mut client = app.client();
+    let account = Account::new("alice");
+    // recoveryWrap is an AES-KW blob: exactly 40 bytes, no range.
+    for len in [39usize, 41] {
+        let mut body = account.register_body();
+        body["recoveryWrap"] = json!(b64_bytes(len));
+        client
+            .anon("POST", "/api/auth/register", Some(body))
+            .await
+            .assert_status(400);
+    }
+    let mut body = account.register_body();
+    body["recoveryWrap"] = json!(b64_bytes(40));
+    client
+        .post_json("/api/auth/register", body)
+        .await
+        .assert_status(201);
+
+    // Rewrapped wrappedKey likewise: exactly 40.
+    let file_id = db::new_id();
+    upload_file(&mut client, &file_id, &[vec![7u8; 32]]).await;
+    let new_account = Account::new("alice");
+    for len in [39usize, 41] {
+        client
+            .post_json(
+                "/api/me/password",
+                json!({
+                    "currentVerifier": account.verifier,
+                    "newAuthSalt": new_account.auth_salt,
+                    "newMasterSalt": new_account.master_salt,
+                    "newVerifier": new_account.verifier,
+                    "rewrapped": [{
+                        "nodeId": file_id,
+                        "wrappedKey": b64_bytes(len),
+                        "metaIv": meta_iv(),
+                        "metaCt": meta_ct(),
+                    }],
+                }),
+            )
+            .await
+            .assert_status(400);
+    }
+}
+
+#[tokio::test]
+async fn login_start_is_rate_limited() {
+    let app = TestApp::start().await;
+    let mut client = app.client();
+    for attempt in 1..=10 {
+        let resp = client
+            .anon(
+                "POST",
+                "/api/auth/login/start",
+                Some(json!({ "username": "ghost" })),
+            )
+            .await;
+        assert_eq!(resp.status, 200, "attempt {attempt}");
+    }
+    client
+        .anon(
+            "POST",
+            "/api/auth/login/start",
+            Some(json!({ "username": "ghost" })),
+        )
+        .await
+        .assert_status(429);
 }
 
 #[tokio::test]
@@ -1369,7 +1939,8 @@ async fn password_change_rewraps_and_revokes_other_sessions() {
         .await;
     assert_eq!(start.json()["authSalt"], json!(account.auth_salt));
 
-    // Correct change: 204, other sessions revoked, current one survives.
+    // Correct change: 204, other sessions revoked, current one rotated
+    // (the cookie jar picks up the fresh token).
     client
         .post_json(
             "/api/me/password",
@@ -2154,6 +2725,8 @@ fn config_and_error_surface() {
         storage: StorageKind::Local,
         s3: None,
         cookie_secure: false,
+        production: false,
+        behind_tls_proxy: false,
         web_dir: dir.join("missing-web"),
         web_dir_explicit: true,
     };

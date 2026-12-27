@@ -13,6 +13,12 @@
  *   Aborts propagate as DOMException AbortError, untouched.
  * - Chunk upload uses XMLHttpRequest for upload progress; downloads use
  *   fetch and can report progress via the response stream.
+ * - MITM/downgrade hardening: crypto parameters are pinned client-side
+ *   (crypto.ts). Every JSON response is screened for server-supplied KDF
+ *   parameters that disagree with the pinned constants, salts/wraps/IVs
+ *   are shape-validated before use, and node listings are checked
+ *   against per-account localStorage watermarks so a rolled-back server
+ *   state is refused instead of silently accepted (see below).
  */
 
 import type {
@@ -40,10 +46,23 @@ import type {
   RegisterResponse,
   SessionInfo,
   ShareRecord,
+  TotpDisableRequest,
+  TotpSetupRequest,
   TotpSetupResponse,
   UpdateNodeMetaRequest,
   UploadChunkResponse,
 } from './types';
+import {
+  CryptoError,
+  IV_BYTES,
+  SHARE_PASSWORD_WRAP_BYTES,
+  WRAPPED_KEY_BYTES,
+  assertCanonicalBase64,
+  assertPinnedCryptoParams,
+  deriveVerifier,
+  validateSalt,
+  validateSaltPair,
+} from './crypto';
 
 export const CSRF_COOKIE = 'umbra_csrf';
 export const CSRF_HEADER = 'x-umbra-csrf';
@@ -157,6 +176,17 @@ async function request<T>(
     }
   }
   if (!res.ok) throw errorFromBody(res.status, parsed, text);
+  // Downgrade tripwire: the protocol never sends crypto parameters, so a
+  // response carrying weaker ones (iterations/hash/key length/…) is a
+  // MITM or broken server. Refuse loudly rather than ignore it.
+  try {
+    assertPinnedCryptoParams(parsed);
+  } catch (err) {
+    if (err instanceof CryptoError) {
+      throw new ApiError(0, 'crypto_param_mismatch', err.message);
+    }
+    throw err;
+  }
   return parsed as T;
 }
 
@@ -180,6 +210,177 @@ function asNode(data: unknown): NodeRecord {
 
 const enc = encodeURIComponent;
 
+/** Wrap a crypto shape-validation failure as an ApiError for callers. */
+function badResponse(err: unknown): ApiError {
+  return new ApiError(
+    0,
+    'bad_response',
+    err instanceof Error ? err.message : 'Malformed server response.',
+  );
+}
+
+const NODE_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Shape-validate one server node record before any of it reaches crypto:
+ * UUID id, canonical 12-byte meta IV, canonical metadata ciphertext,
+ * wrapped key either null or exactly one AES-KW wrap, sane cipherBytes
+ * and a parseable updatedAt. Anything else is a broken/hostile server.
+ */
+function validateNodeRecord(record: NodeRecord): NodeRecord {
+  try {
+    if (!record || typeof record !== 'object') throw new CryptoError('Invalid node record.');
+    if (typeof record.id !== 'string' || !NODE_ID_RE.test(record.id)) {
+      throw new CryptoError('Invalid node id in server response.');
+    }
+    if (record.kind !== 'file' && record.kind !== 'folder') {
+      throw new CryptoError('Invalid node kind in server response.');
+    }
+    assertCanonicalBase64(record.metaIv, IV_BYTES, 'node metadata IV');
+    assertCanonicalBase64(record.metaCt, 16, 'node metadata ciphertext', false);
+    if (record.wrappedKey !== null) {
+      assertCanonicalBase64(record.wrappedKey, WRAPPED_KEY_BYTES, 'wrapped file key');
+    }
+    if (!Number.isSafeInteger(record.cipherBytes) || record.cipherBytes < 0) {
+      throw new CryptoError('Invalid cipherBytes in server response.');
+    }
+    if (
+      typeof record.updatedAt !== 'string' ||
+      Number.isNaN(Date.parse(record.updatedAt))
+    ) {
+      throw new CryptoError('Invalid updatedAt in server response.');
+    }
+  } catch (err) {
+    throw badResponse(err);
+  }
+  return record;
+}
+
+// ---------------------------------------------------------------------------
+// Rollback watermarks
+//
+// GCM/AAD stop a server forging or transplanting ciphertext, but not
+// replaying an older, valid state (DB rollback / MITM replay). As a
+// client-side monotonic check we remember, per account, the newest
+// updatedAt seen for each node id in localStorage, plus a tombstone
+// timestamp when this client deletes a node. A listing in which a known
+// node reappears with an older updatedAt (or a deleted node reappears at
+// all) is refused with code "rollback_detected" instead of silently
+// presenting rolled-back data.
+//
+// Limits, honestly: localStorage is attacker-clearable (clearing site
+// data, a fresh browser, or private mode resets the check), updatedAt is
+// server-asserted plaintext (a malicious server can lie it forward while
+// rolling ciphertext back — this catches honest-server restores and
+// naive replay, not a fully malicious server), and a deliberate server
+// restore will trip it until site data is cleared. There is no
+// server-signed version counter in the protocol; that would be the real
+// fix and needs a server change.
+// ---------------------------------------------------------------------------
+
+const WATERMARK_PREFIX = 'umbra.nodeWatermarks.v1.';
+const WATERMARK_MAX_ENTRIES = 20_000;
+
+/** Account whose nodes listNodes() is serving; set by auth calls below. */
+let currentAccount: string | null = null;
+
+/**
+ * Whether the current account has TOTP enabled, as last reported by the
+ * server (`totpEnabled` on the user object from getMe/login/register).
+ * Null when unknown: step-up flows then try without a code first and
+ * prompt only if the server answers `totp_required`.
+ */
+let currentTotpEnabled: boolean | null = null;
+
+function noteAccount(user: unknown): void {
+  if (
+    user &&
+    typeof user === 'object' &&
+    typeof (user as { username?: unknown }).username === 'string'
+  ) {
+    currentAccount = (user as { username: string }).username;
+    const totpEnabled = (user as { totpEnabled?: unknown }).totpEnabled;
+    if (typeof totpEnabled === 'boolean') currentTotpEnabled = totpEnabled;
+  }
+}
+
+function readWatermarks(account: string): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(WATERMARK_PREFIX + encodeURIComponent(account));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [id, ms] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof ms === 'number' && Number.isFinite(ms)) out[id] = ms;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeWatermarks(account: string, marks: Record<string, number>): void {
+  try {
+    const entries = Object.entries(marks);
+    // Bound growth; dropping the oldest tombstones only weakens the
+    // check for long-deleted nodes, never creates a false refusal.
+    const kept =
+      entries.length > WATERMARK_MAX_ENTRIES
+        ? entries.sort((a, b) => b[1] - a[1]).slice(0, WATERMARK_MAX_ENTRIES)
+        : entries;
+    window.localStorage.setItem(
+      WATERMARK_PREFIX + encodeURIComponent(account),
+      JSON.stringify(Object.fromEntries(kept)),
+    );
+  } catch {
+    // Storage unavailable/full: the check degrades to this session only.
+  }
+}
+
+/**
+ * Refuse a node listing that regresses below the watermarks for
+ * `account`, otherwise advance the watermarks. No-ops when the account
+ * is unknown or localStorage is unavailable (e.g. tests).
+ */
+function checkNodeWatermarks(account: string | null, records: NodeRecord[]): void {
+  if (!account || typeof window === 'undefined') return;
+  const marks = readWatermarks(account);
+  for (const record of records) {
+    const seen = marks[record.id];
+    const updatedMs = Date.parse(record.updatedAt);
+    if (seen !== undefined && updatedMs < seen) {
+      throw new ApiError(
+        0,
+        'rollback_detected',
+        'The server returned an older version of a file than this browser ' +
+          'has already seen. This can mean the server was restored from a ' +
+          'backup, or its data was rolled back. Refusing to show possibly ' +
+          'rolled-back files; if the restore was intentional, clear this ' +
+          "site's browser data to reset the check.",
+      );
+    }
+  }
+  let changed = false;
+  for (const record of records) {
+    const updatedMs = Date.parse(record.updatedAt);
+    if (marks[record.id] === undefined || updatedMs > marks[record.id]) {
+      marks[record.id] = updatedMs;
+      changed = true;
+    }
+  }
+  if (changed) writeWatermarks(account, marks);
+}
+
+/** Tombstone a node this client deleted, so its reappearance is refused. */
+function tombstoneNode(id: string): void {
+  if (!currentAccount || typeof window === 'undefined') return;
+  const marks = readWatermarks(currentAccount);
+  marks[id] = Math.max(marks[id] ?? 0, Date.now());
+  writeWatermarks(currentAccount, marks);
+}
+
 // ---------------------------------------------------------------------------
 // Health + auth
 // ---------------------------------------------------------------------------
@@ -188,29 +389,51 @@ export function health(options?: RequestOptions): Promise<HealthResponse> {
   return request<HealthResponse>('GET', '/api/health', undefined, options);
 }
 
-export function register(req: RegisterRequest): Promise<RegisterResponse> {
-  return request<RegisterResponse>('POST', '/api/auth/register', req);
+export async function register(req: RegisterRequest): Promise<RegisterResponse> {
+  const data = await request<RegisterResponse>('POST', '/api/auth/register', req);
+  noteAccount(data?.user);
+  return data;
 }
 
 /** Fetch the salts needed to derive keys. Unknown users get fake salts of the same shape. */
-export function loginStart(username: string): Promise<LoginStartResponse> {
-  return request<LoginStartResponse>('POST', '/api/auth/login/start', { username });
+export async function loginStart(username: string): Promise<LoginStartResponse> {
+  const data = await request<Record<string, unknown>>(
+    'POST',
+    '/api/auth/login/start',
+    { username },
+  );
+  try {
+    // Exact-length canonical salts, auth != master, before any derivation.
+    // Extra fields (e.g. smuggled KDF params) are dropped, and mismatched
+    // params were already refused by the request() tripwire.
+    return validateSaltPair(data?.authSalt, data?.masterSalt);
+  } catch (err) {
+    throw badResponse(err);
+  }
 }
 
 /**
  * Log in with the derived verifier. Throws ApiError code "totp_required" or
  * "totp_invalid" (401) when TOTP applies.
  */
-export function login(req: LoginRequest): Promise<LoginResponse> {
-  return request<LoginResponse>('POST', '/api/auth/login', req);
+export async function login(req: LoginRequest): Promise<LoginResponse> {
+  const data = await request<LoginResponse>('POST', '/api/auth/login', req);
+  noteAccount(data?.user);
+  if (!currentAccount) currentAccount = req.username;
+  if (!data?.user) currentTotpEnabled = null;
+  return data;
 }
 
 export async function logout(): Promise<void> {
   await request<unknown>('POST', '/api/auth/logout');
+  currentAccount = null;
+  currentTotpEnabled = null;
 }
 
-export function getMe(options?: RequestOptions): Promise<MeResponse> {
-  return request<MeResponse>('GET', '/api/me', undefined, options);
+export async function getMe(options?: RequestOptions): Promise<MeResponse> {
+  const data = await request<MeResponse>('GET', '/api/me', undefined, options);
+  noteAccount(data);
+  return data;
 }
 
 export async function listSessions(): Promise<SessionInfo[]> {
@@ -221,21 +444,235 @@ export async function deleteSession(id: string): Promise<void> {
   await request<unknown>('DELETE', `/api/me/sessions/${enc(id)}`);
 }
 
-/** Atomic password change: client re-wraps/re-encrypts everything first. */
-export async function changePassword(req: ChangePasswordRequest): Promise<void> {
-  await request<unknown>('POST', '/api/me/password', req);
+// ---------------------------------------------------------------------------
+// Step-up proof for sensitive account changes
+//
+// The hardened server requires fresh proof beyond the session cookie:
+//   - TOTP setup:   POST   /api/me/totp/setup  { verifier }
+//   - TOTP disable: DELETE /api/me/totp        { verifier, totp }
+//   - Password change with TOTP on: a current code in `totp`
+//     (401 totp_required / totp_invalid without a valid one; the server
+//     changes nothing on those answers, so retrying with a code is safe).
+// Callers may pass the proof explicitly. When they omit it, the API asks
+// the registered UI handler (App.tsx mounts the modal) for the password
+// or code and derives the verifier from the password exactly like
+// password change derives `currentVerifier`: loginStart salts +
+// deriveVerifier. The password itself never leaves the browser. A wrong
+// password/code re-prompts with the error shown, up to
+// MAX_STEP_UP_ATTEMPTS prompts; cancelling throws ApiError code
+// "cancelled" and nothing is changed. These endpoints rotate the
+// session: the fresh session/CSRF cookies ride the response and the
+// browser stores them automatically (the CSRF header is re-read from
+// the cookie on every request, so the next mutation uses the new one).
+// ---------------------------------------------------------------------------
+
+/** One step-up confirmation the UI must collect from the user. */
+export interface StepUpPrompt {
+  kind: 'password' | 'totp';
+  title: string;
+  message: string;
+  confirmLabel: string;
+  /** Why the previous attempt was rejected; shown in the prompt. */
+  error?: string;
 }
 
-export function setupTotp(): Promise<TotpSetupResponse> {
-  return request<TotpSetupResponse>('POST', '/api/me/totp/setup');
+/** Resolves with the entered password/code, or null when cancelled. */
+export type StepUpPromptHandler = (prompt: StepUpPrompt) => Promise<string | null>;
+
+let stepUpPromptHandler: StepUpPromptHandler | null = null;
+
+/** Register (or clear, with null) the UI that collects step-up proof. */
+export function setStepUpPromptHandler(handler: StepUpPromptHandler | null): void {
+  stepUpPromptHandler = handler;
+}
+
+const MAX_STEP_UP_ATTEMPTS = 3;
+
+async function promptStepUp(prompt: StepUpPrompt): Promise<string> {
+  if (!stepUpPromptHandler) {
+    throw new ApiError(
+      0,
+      'step_up_unavailable',
+      'This action needs extra confirmation, but no confirmation prompt is ' +
+        'available. Reload the page and try again.',
+    );
+  }
+  const value = await stepUpPromptHandler(prompt);
+  if (value === null) {
+    throw new ApiError(0, 'cancelled', 'Cancelled — nothing was changed.');
+  }
+  return value;
+}
+
+function isTotpError(err: unknown): err is ApiError {
+  return (
+    err instanceof ApiError &&
+    (err.code === 'totp_required' || err.code === 'totp_invalid')
+  );
+}
+
+const TOTP_CODE_REJECTED =
+  'That code was not accepted. Check the time on your device and enter the next code.';
+
+/**
+ * Atomic password change: client re-wraps/re-encrypts everything first.
+ * When TOTP is enabled the server also requires a current code: pass it
+ * as `req.totp`, or omit it and the user is prompted (up front when
+ * getMe/login reported TOTP on; after a `totp_required` answer when the
+ * state was unknown or stale). A rejected code re-prompts instead of
+ * failing the whole change.
+ */
+export async function changePassword(req: ChangePasswordRequest): Promise<void> {
+  let totp = req.totp;
+  let prompts = 0;
+  let promptError: string | undefined;
+  for (;;) {
+    if (!totp && currentTotpEnabled === true) {
+      prompts += 1;
+      totp = await promptStepUp({
+        kind: 'totp',
+        title: 'Enter your two-factor code',
+        message:
+          'Two-factor authentication is on for this account, so changing ' +
+          'your password also requires a current code from your ' +
+          'authenticator app.',
+        confirmLabel: 'Change password',
+        ...(promptError ? { error: promptError } : {}),
+      });
+    }
+    try {
+      await request<unknown>(
+        'POST',
+        '/api/me/password',
+        totp ? { ...req, totp } : req,
+      );
+      return;
+    } catch (err) {
+      if (!isTotpError(err) || prompts >= MAX_STEP_UP_ATTEMPTS) throw err;
+      // The server rejected the change, so nothing was applied; collect
+      // a (fresh) code and retry the same payload.
+      currentTotpEnabled = true;
+      promptError =
+        err.code === 'totp_invalid'
+          ? TOTP_CODE_REJECTED
+          : 'Two-factor authentication is on for this account. Enter a ' +
+            'current code from your authenticator app to continue.';
+      totp = undefined;
+    }
+  }
+}
+
+/**
+ * Start TOTP setup. The server requires step-up proof of the current
+ * password as `{ verifier }`: pass the current auth verifier explicitly,
+ * or omit it and the user is prompted for their password, from which the
+ * verifier is derived (loginStart salts + deriveVerifier, the same
+ * derivation password change uses for `currentVerifier`). A wrong
+ * password re-prompts; cancelling throws code "cancelled".
+ */
+export async function setupTotp(verifier?: string): Promise<TotpSetupResponse> {
+  if (verifier) {
+    const body: TotpSetupRequest = { verifier };
+    return request<TotpSetupResponse>('POST', '/api/me/totp/setup', body);
+  }
+  if (!currentAccount) {
+    throw new ApiError(
+      0,
+      'step_up_unavailable',
+      'Your session is not fully loaded. Sign in again, then set up ' +
+        'two-factor authentication.',
+    );
+  }
+  const username = currentAccount;
+  let authSalt: string | null = null;
+  let promptError: string | undefined;
+  for (let attempt = 1; attempt <= MAX_STEP_UP_ATTEMPTS; attempt += 1) {
+    const password = await promptStepUp({
+      kind: 'password',
+      title: 'Confirm your password',
+      message:
+        'Enter your password to set up two-factor authentication. Your ' +
+        'password never leaves this browser — only a derived verifier ' +
+        'is sent to prove it is you.',
+      confirmLabel: 'Continue',
+      ...(promptError ? { error: promptError } : {}),
+    });
+    if (authSalt === null) {
+      authSalt = (await loginStart(username)).authSalt;
+    }
+    const derived = await deriveVerifier(password, authSalt);
+    try {
+      const body: TotpSetupRequest = { verifier: derived };
+      return await request<TotpSetupResponse>('POST', '/api/me/totp/setup', body);
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.status !== 401) throw err;
+      if (attempt === MAX_STEP_UP_ATTEMPTS) {
+        throw new ApiError(
+          err.status,
+          err.code,
+          'That password is incorrect. Two-factor setup was not started.',
+        );
+      }
+      promptError = 'That password is incorrect. Try again.';
+    }
+  }
+  // Unreachable: the loop returns or throws on its last attempt.
+  throw new ApiError(0, 'step_up_unavailable', 'Two-factor setup did not start.');
 }
 
 export async function confirmTotp(code: string): Promise<void> {
   await request<unknown>('POST', '/api/me/totp/confirm', { code });
+  currentTotpEnabled = true;
 }
 
-export async function disableTotp(verifier: string): Promise<void> {
-  await request<unknown>('DELETE', '/api/me/totp', { verifier });
+/**
+ * Disable TOTP. The server requires proof of both factors,
+ * `{ verifier, totp }`: pass the current auth verifier and a current
+ * code explicitly, or omit the code and the user is prompted for it. A
+ * rejected code re-prompts; a wrong verifier fails as an incorrect
+ * password. Cancelling throws code "cancelled" and TOTP stays on.
+ */
+export async function disableTotp(verifier: string, totp?: string): Promise<void> {
+  if (totp) {
+    const body: TotpDisableRequest = { verifier, totp };
+    await request<unknown>('DELETE', '/api/me/totp', body);
+    currentTotpEnabled = false;
+    return;
+  }
+  let promptError: string | undefined;
+  for (let attempt = 1; attempt <= MAX_STEP_UP_ATTEMPTS; attempt += 1) {
+    const code = await promptStepUp({
+      kind: 'totp',
+      title: 'Enter your two-factor code',
+      message:
+        'Turning off two-factor authentication also requires a current ' +
+        'code from your authenticator app.',
+      confirmLabel: 'Turn off',
+      ...(promptError ? { error: promptError } : {}),
+    });
+    try {
+      const body: TotpDisableRequest = { verifier, totp: code };
+      await request<unknown>('DELETE', '/api/me/totp', body);
+      currentTotpEnabled = false;
+      return;
+    } catch (err) {
+      if (isTotpError(err)) {
+        if (attempt === MAX_STEP_UP_ATTEMPTS) {
+          throw new ApiError(
+            err.status,
+            err.code,
+            `${TOTP_CODE_REJECTED} Two-factor authentication is still on.`,
+          );
+        }
+        promptError = TOTP_CODE_REJECTED;
+        continue;
+      }
+      if (err instanceof ApiError && err.status === 401) {
+        throw new ApiError(err.status, err.code, 'That password is incorrect.');
+      }
+      throw err;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -252,10 +689,24 @@ export async function recoveryStart(username: string): Promise<RecoveryStartResp
     '/api/auth/recovery/start',
     { username },
   );
-  return {
-    recoveryWrap: typeof data.recoveryWrap === 'string' ? data.recoveryWrap : null,
-    recoverySalt: typeof data.recoverySalt === 'string' ? data.recoverySalt : null,
-  };
+  const recoveryWrap =
+    typeof data.recoveryWrap === 'string' ? data.recoveryWrap : null;
+  const recoverySalt =
+    typeof data.recoverySalt === 'string' ? data.recoverySalt : null;
+  try {
+    // Wrap and salt arrive together (real or fake, same shape) or not at
+    // all; validate exact shapes before either reaches crypto.
+    if ((recoveryWrap === null) !== (recoverySalt === null)) {
+      throw new CryptoError('Recovery response is missing its wrap or salt.');
+    }
+    if (recoveryWrap !== null) {
+      assertCanonicalBase64(recoveryWrap, WRAPPED_KEY_BYTES, 'recovery wrap');
+    }
+    if (recoverySalt !== null) validateSalt(recoverySalt, 'recoverySalt');
+  } catch (err) {
+    throw badResponse(err);
+  }
+  return { recoveryWrap, recoverySalt };
 }
 
 /**
@@ -272,7 +723,8 @@ export async function recoveryVerify(
     username,
     recoveryVerifier,
   });
-  const nodes = asArray<NodeRecord>(data, 'nodes');
+  const nodes = asArray<NodeRecord>(data, 'nodes').map(validateNodeRecord);
+  checkNodeWatermarks(username, nodes);
   let recoveryToken: string | undefined;
   if (data && typeof data === 'object') {
     const record = data as Record<string, unknown>;
@@ -316,6 +768,8 @@ export async function recoveryReset(
     recoverySalt: req.newRecoverySalt,
   });
   if (data && typeof data === 'object' && 'user' in data) {
+    noteAccount((data as RecoveryResetResponse).user);
+    if (!currentAccount) currentAccount = req.username;
     return data as RecoveryResetResponse;
   }
   // Bare user object, or an empty body with only session cookies: the
@@ -328,10 +782,12 @@ export async function recoveryReset(
 // ---------------------------------------------------------------------------
 
 export async function listNodes(options?: RequestOptions): Promise<NodeRecord[]> {
-  return asArray<NodeRecord>(
+  const records = asArray<NodeRecord>(
     await request<unknown>('GET', '/api/nodes', undefined, options),
     'nodes',
-  );
+  ).map(validateNodeRecord);
+  checkNodeWatermarks(currentAccount, records);
+  return records;
 }
 
 export async function createFolder(req: CreateFolderRequest): Promise<NodeRecord> {
@@ -348,6 +804,7 @@ export async function updateNodeMeta(
 /** Delete a node, its chunks, and its shares. Folders: delete descendants first. */
 export async function deleteNode(id: string): Promise<void> {
   await request<unknown>('DELETE', `/api/nodes/${enc(id)}`);
+  tombstoneNode(id);
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +883,16 @@ export function uploadChunk(
         }
       }
       if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          assertPinnedCryptoParams(parsed);
+        } catch (err) {
+          reject(
+            err instanceof CryptoError
+              ? new ApiError(0, 'crypto_param_mismatch', err.message)
+              : err,
+          );
+          return;
+        }
         const received =
           parsed &&
           typeof parsed === 'object' &&
@@ -604,8 +1071,32 @@ export async function deleteShare(id: string): Promise<void> {
 }
 
 /** Public share info. Expired and missing shares both 404 with the same error. */
-export function getPublicShare(id: string): Promise<PublicShareResponse> {
-  return request<PublicShareResponse>('GET', `/api/public/shares/${enc(id)}`);
+export async function getPublicShare(id: string): Promise<PublicShareResponse> {
+  const data = await request<PublicShareResponse>(
+    'GET',
+    `/api/public/shares/${enc(id)}`,
+  );
+  try {
+    assertCanonicalBase64(data?.shareMetaIv, IV_BYTES, 'share metadata IV');
+    assertCanonicalBase64(data?.shareMetaCt, 16, 'share metadata ciphertext', false);
+    if (data.passwordWrap !== null && data.passwordWrap !== undefined) {
+      // Exact pinned salt||iv||ct||tag shape; lengths are never server-steered.
+      assertCanonicalBase64(
+        data.passwordWrap,
+        SHARE_PASSWORD_WRAP_BYTES,
+        'share password wrap',
+      );
+    }
+    if (!Number.isSafeInteger(data.chunkCount) || data.chunkCount < 0) {
+      throw new CryptoError('Invalid chunkCount in share response.');
+    }
+    if (!Number.isSafeInteger(data.cipherBytes) || data.cipherBytes < 0) {
+      throw new CryptoError('Invalid cipherBytes in share response.');
+    }
+  } catch (err) {
+    throw badResponse(err);
+  }
+  return data;
 }
 
 /** Download one ciphertext chunk through a public share. */
@@ -648,6 +1139,7 @@ export const api = {
   setupTotp,
   confirmTotp,
   disableTotp,
+  setStepUpPromptHandler,
   listNodes,
   createFolder,
   updateNodeMeta,

@@ -15,6 +15,31 @@
 //! | `UMBRA_S3_SECRET_KEY`  | —                    | Optional; pair with access key            |
 //! | `UMBRA_COOKIE_SECURE`  | `0`                  | `1` behind TLS (adds `Secure` to cookies) |
 //! | `UMBRA_WEB_DIR`        | `web/dist`           | Built frontend assets to serve            |
+//! | `UMBRA_ENV`            | `development`        | `production` enables fail-closed checks   |
+//! | `UMBRA_BEHIND_TLS_PROXY`| `0`                 | `1` declares a TLS-terminating proxy      |
+//!
+//! ## Production mode (fail-closed)
+//!
+//! Production is selected with exactly one switch: `UMBRA_ENV=production`
+//! (the only other accepted value is `development`; anything else is a
+//! startup error, so a typo cannot silently run development settings).
+//! There is no native TLS listener: production TLS is terminated by a
+//! reverse proxy in front of this process. In production the server
+//! **refuses to start** unless both are set:
+//!
+//! * `UMBRA_COOKIE_SECURE=1` — session/CSRF cookies carry `Secure`.
+//! * `UMBRA_BEHIND_TLS_PROXY=1` — the operator declares that a proxy
+//!   terminates TLS, strips/overwrites `X-Forwarded-Proto` (and
+//!   `Forwarded`), and is the only route to this origin. Only under this
+//!   declaration are forwarded-proto headers trusted at all, and only
+//!   then are HSTS and CSP `upgrade-insecure-requests` emitted (both are
+//!   meaningless-to-harmful over plaintext local HTTP). If the origin is
+//!   directly reachable, anyone can spoof `X-Forwarded-Proto: https`, so
+//!   bind loopback / firewall the origin port to the proxy.
+//!
+//! `UMBRA_BEHIND_TLS_PROXY=1` without `UMBRA_COOKIE_SECURE=1` is refused
+//! in every mode: declaring TLS while issuing non-`Secure` session
+//! cookies is always a misconfiguration.
 //!
 //! Boolean variables accept `1/0`, `true/false`, `yes/no`, `on/off`
 //! (case-insensitive). Anything else is a startup error rather than a
@@ -91,6 +116,15 @@ pub struct Config {
     /// whenever the server is reachable over TLS; `false` is only for
     /// localhost development and is warned about loudly at startup.
     pub cookie_secure: bool,
+    /// `UMBRA_ENV=production`. Enables fail-closed startup validation,
+    /// HSTS, CSP `upgrade-insecure-requests`, and plaintext refusal via
+    /// the trusted forwarded-proto header. See module docs.
+    pub production: bool,
+    /// `UMBRA_BEHIND_TLS_PROXY=1`: a TLS-terminating reverse proxy is
+    /// declared in front of this process and is the only route to it.
+    /// This is the sole condition under which forwarded-proto headers
+    /// are trusted; without it they are attacker-controlled and ignored.
+    pub behind_tls_proxy: bool,
     /// Directory containing the built frontend (`web/dist` by default).
     /// May not exist in API-only deployments; the caller decides whether
     /// that is fatal. See [`Config::resolve_web_dir`].
@@ -131,8 +165,10 @@ impl Config {
         };
 
         let allow_register = parse_bool_env("UMBRA_ALLOW_REGISTER", true)?;
+        let production = parse_environment_env()?;
+        let behind_tls_proxy = parse_bool_env("UMBRA_BEHIND_TLS_PROXY", false)?;
         let cookie_secure = parse_bool_env("UMBRA_COOKIE_SECURE", false)?;
-        if !cookie_secure {
+        if !cookie_secure && !production {
             tracing::warn!(
                 "UMBRA_COOKIE_SECURE is not set: session cookies will NOT have the \
                  Secure attribute. This is only acceptable for localhost development; \
@@ -178,7 +214,7 @@ impl Config {
             _ => (PathBuf::from("web/dist"), false),
         };
 
-        Ok(Config {
+        let config = Config {
             bind,
             data_dir,
             db_path,
@@ -187,9 +223,49 @@ impl Config {
             storage,
             s3,
             cookie_secure,
+            production,
+            behind_tls_proxy,
             web_dir,
             web_dir_explicit,
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Fail-closed transport validation, run by [`Config::from_env`]
+    /// (and again by `main` as a belt-and-braces check). Kept as a pure
+    /// method so tests can exercise refusal without touching process env.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.behind_tls_proxy && !self.cookie_secure {
+            return Err(anyhow!(
+                "UMBRA_BEHIND_TLS_PROXY=1 declares TLS termination but UMBRA_COOKIE_SECURE is not 1: refusing to issue non-Secure session cookies behind TLS"
+            ));
+        }
+        if self.production {
+            let mut missing = Vec::new();
+            if !self.cookie_secure {
+                missing.push("UMBRA_COOKIE_SECURE=1");
+            }
+            if !self.behind_tls_proxy {
+                missing.push(
+                    "UMBRA_BEHIND_TLS_PROXY=1 (a TLS-terminating reverse proxy must front this process; there is no native TLS listener)",
+                );
+            }
+            if !missing.is_empty() {
+                return Err(anyhow!(
+                    "UMBRA_ENV=production refuses to start without: {}",
+                    missing.join(" and ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// True only when HSTS / `upgrade-insecure-requests` may be emitted:
+    /// production with TLS explicitly declared via the proxy flag.
+    /// Never inferred from `cookie_secure` alone or from request headers.
+    pub fn tls_declared(&self) -> bool {
+        self.production && self.behind_tls_proxy
     }
 
     /// Create the data directory (and the database file's parent
@@ -256,6 +332,25 @@ fn required_env(name: &str) -> anyhow::Result<String> {
     optional_env(name).ok_or_else(|| anyhow!("{name} must be set when UMBRA_STORAGE=s3"))
 }
 
+/// `UMBRA_ENV`: `production` or `development` (default). Unknown values
+/// are a startup error rather than a silent development fallback.
+fn parse_environment_env() -> anyhow::Result<bool> {
+    match std::env::var("UMBRA_ENV") {
+        Ok(v) => parse_environment(&v).ok_or_else(|| {
+            anyhow!("UMBRA_ENV={v:?} is not supported (expected \"production\" or \"development\")")
+        }),
+        Err(_) => Ok(false),
+    }
+}
+
+fn parse_environment(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "development" => Some(false),
+        "production" => Some(true),
+        _ => None,
+    }
+}
+
 fn parse_bool_env(name: &str, default: bool) -> anyhow::Result<bool> {
     match std::env::var(name) {
         Ok(v) => parse_bool(&v).ok_or_else(|| {
@@ -288,6 +383,56 @@ mod tests {
         for v in ["", "2", "enabled", "y"] {
             assert_eq!(parse_bool(v), None, "{v}");
         }
+    }
+
+    #[test]
+    fn environment_parsing_is_strict() {
+        assert_eq!(parse_environment("production"), Some(true));
+        assert_eq!(parse_environment(" Production "), Some(true));
+        assert_eq!(parse_environment("development"), Some(false));
+        assert_eq!(parse_environment(""), Some(false));
+        // Typos/abbreviations must not silently select development.
+        for v in ["prod", "prodcution", "staging", "1"] {
+            assert_eq!(parse_environment(v), None, "{v}");
+        }
+    }
+
+    fn bare_config(production: bool, cookie_secure: bool, behind_tls_proxy: bool) -> Config {
+        Config {
+            bind: "127.0.0.1:8080".parse().unwrap(),
+            data_dir: PathBuf::from("./data"),
+            db_path: PathBuf::from("./data/umbra.db"),
+            quota_bytes: DEFAULT_QUOTA_BYTES,
+            allow_register: true,
+            storage: StorageKind::Local,
+            s3: None,
+            cookie_secure,
+            production,
+            behind_tls_proxy,
+            web_dir: PathBuf::from("web/dist"),
+            web_dir_explicit: false,
+        }
+    }
+
+    #[test]
+    fn production_validation_fails_closed() {
+        // Development defaults are fine; production requires both flags.
+        assert!(bare_config(false, false, false).validate().is_ok());
+        assert!(bare_config(true, true, true).validate().is_ok());
+        for (cookie, proxy) in [(false, false), (true, false), (false, true)] {
+            let err = bare_config(true, cookie, proxy).validate().unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("production") || msg.contains("UMBRA_COOKIE_SECURE"),
+                "{msg}"
+            );
+        }
+        // TLS declared without Secure cookies is refused in any mode.
+        assert!(bare_config(false, false, true).validate().is_err());
+        // HSTS gating: only production + declared TLS.
+        assert!(bare_config(true, true, true).tls_declared());
+        assert!(!bare_config(false, true, true).tls_declared());
+        assert!(!bare_config(true, true, false).tls_declared());
     }
 
     #[test]

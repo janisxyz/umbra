@@ -454,9 +454,11 @@ function TotpDisableModal({ onClose }: { onClose: () => void }) {
       onClose();
     } catch (err) {
       setError(
-        err instanceof ApiError && err.status === 401
-          ? 'That password is incorrect.'
-          : errorMessage(err, 'Could not disable two-factor authentication.'),
+        err instanceof ApiError && err.code === 'totp_invalid'
+          ? 'That code was not accepted. Two-factor authentication is still on.'
+          : err instanceof ApiError && err.status === 401
+            ? 'That password is incorrect.'
+            : errorMessage(err, 'Could not disable two-factor authentication.'),
       );
     } finally {
       setBusy(false);

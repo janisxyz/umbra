@@ -30,7 +30,7 @@ use crate::auth::AuthUser;
 use crate::db::{new_id, now_unix, rfc3339};
 use crate::error::{ApiError, ApiResult};
 use crate::files::{
-    chunk_response, parse_uuid, storage_api_err, validate_b64, validate_meta,
+    check_stored_chunk, chunk_response, parse_uuid, storage_api_err, validate_b64, validate_meta,
     MAX_JSON_BODY_BYTES,
 };
 use crate::storage::chunk_key;
@@ -39,10 +39,23 @@ use crate::AppState;
 /// Longest share lifetime accepted: ~10 years. Bounds accidental
 /// "expires in the year 9999" records while staying out of the way.
 const MAX_SHARE_LIFETIME_SECS: i64 = 10 * 365 * 24 * 60 * 60;
-/// Decoded `passwordWrap` bounds. The real value is
-/// salt(16) || iv(12) || AES-GCM(64-byte payload) + tag(16) = 108 bytes.
-const MIN_PASSWORD_WRAP_BYTES: usize = 64;
-const MAX_PASSWORD_WRAP_BYTES: usize = 512;
+/// Decoded `passwordWrap` length, pinned exactly: the only valid
+/// value is salt(16) || iv(12) || AES-GCM(64-byte payload) + tag(16)
+/// = 108 bytes. A range would let a malicious/compromised client
+/// store a wrap with a truncated salt/IV or a shorter payload that a
+/// future client might unwrap into weaker key material; the KDF
+/// parameters themselves are fixed client-side and not carried in
+/// the blob, so length is the server's only pin.
+const PASSWORD_WRAP_BYTES: usize = 16 + 12 + 64 + 16;
+
+fn validate_password_wrap(password_wrap: &str) -> ApiResult<()> {
+    validate_b64(
+        "passwordWrap",
+        password_wrap,
+        PASSWORD_WRAP_BYTES,
+        PASSWORD_WRAP_BYTES,
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Owner-side shares
@@ -123,12 +136,7 @@ async fn create_share(
         &req.share_meta_ct,
     )?;
     if let Some(password_wrap) = &req.password_wrap {
-        validate_b64(
-            "passwordWrap",
-            password_wrap,
-            MIN_PASSWORD_WRAP_BYTES,
-            MAX_PASSWORD_WRAP_BYTES,
-        )?;
+        validate_password_wrap(password_wrap)?;
     }
     let expires_at = parse_expires_at(req.expires_at)?;
     let share_id = new_id();
@@ -286,7 +294,8 @@ fn load_public_share(
             .query_row(
                 "SELECT s.id, s.node_id, s.user_id, s.share_meta_iv, s.share_meta_ct,
                         s.password_wrap, s.expires_at, n.chunk_count, n.cipher_bytes
-                 FROM shares s JOIN nodes n ON n.id = s.node_id
+                 FROM shares s JOIN nodes n
+                   ON n.id = s.node_id AND n.user_id = s.user_id
                  WHERE s.id = ?1",
                 params![id],
                 |row| {
@@ -377,6 +386,7 @@ async fn public_share_chunk(
         .get_chunk(&chunk_key(&share.owner_id, &share.node_id, idx))
         .await
         .map_err(storage_api_err)?;
+    check_stored_chunk(&bytes)?;
     Ok(chunk_response(bytes))
 }
 
@@ -393,6 +403,19 @@ pub fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+
+    #[test]
+    fn password_wrap_length_is_pinned_exactly() {
+        let encode = |len: usize| {
+            base64::engine::general_purpose::STANDARD.encode(vec![7u8; len])
+        };
+        assert!(validate_password_wrap(&encode(PASSWORD_WRAP_BYTES)).is_ok());
+        for len in [0, 16, 64, 107, 109, 512] {
+            assert!(validate_password_wrap(&encode(len)).is_err(), "len={len}");
+        }
+        assert!(validate_password_wrap("!!!not-base64!!!").is_err());
+    }
 
     #[test]
     fn expires_at_accepts_rfc3339_and_unix_and_rejects_past() {

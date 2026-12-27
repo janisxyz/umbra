@@ -31,6 +31,16 @@ pub struct AppState {
     pub auth_limiter: Arc<RateLimiter>,
     /// Public share endpoints: 60/minute/IP (contract).
     pub share_limiter: Arc<RateLimiter>,
+    /// In-memory TOTP replay guard, keyed per user+secret in routes.
+    /// Belt-and-braces alongside the persisted `users.totp_last_counter`
+    /// (db schema v3), which is the restart-surviving record.
+    pub totp_replay: Arc<totp::ReplayGuard>,
+    /// SHA-384 integrity manifest for the web dist, computed once here
+    /// at startup and served at `/.well-known/umbra-integrity.json`.
+    /// `None` when no frontend build exists (the endpoint then 404s).
+    /// Restart to refresh after a redeploy — hashed assets are immutable
+    /// and `index.html` is `no-store`, so a restart is the deploy unit.
+    pub integrity_manifest: Arc<Option<String>>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -41,12 +51,15 @@ impl std::fmt::Debug for AppState {
 
 impl AppState {
     pub fn new(db: Arc<Db>, config: Arc<Config>, storage: Arc<dyn storage::Storage>) -> Self {
+        let integrity_manifest = Arc::new(routes::compute_integrity_manifest(&config));
         AppState {
             db,
             config,
+            integrity_manifest,
             storage,
             auth_limiter: Arc::new(RateLimiter::auth()),
             share_limiter: Arc::new(RateLimiter::public_share()),
+            totp_replay: Arc::new(totp::ReplayGuard::new()),
         }
     }
 }

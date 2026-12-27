@@ -41,6 +41,11 @@ pub const CSRF_COOKIE: &str = "umbra_csrf";
 pub const CSRF_HEADER: &str = "x-umbra-csrf";
 /// Session lifetime: 30 days from creation (absolute, not sliding).
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+/// Cap on live sessions per user. Login is rate-limited per IP, but a
+/// distributed attacker holding the password could otherwise grow the
+/// sessions table without bound; past the cap the oldest sessions are
+/// evicted (50 devices is far beyond legitimate use).
+pub const MAX_SESSIONS_PER_USER: i64 = 50;
 
 // ---------------------------------------------------------------------------
 // Verifier hashing (Argon2id)
@@ -62,16 +67,80 @@ pub fn hash_verifier(verifier: &str) -> ApiResult<String> {
         .map_err(|e| ApiError::internal(anyhow::anyhow!("argon2 hashing failed: {e}")))
 }
 
+/// Argon2 parameter floor/cap for stored verifier hashes. Verification
+/// normally takes its parameters from the PHC string, so a downgraded
+/// (or absurdly expensive) stored hash — DB tampering, a bad migration,
+/// a future parameter change gone wrong — would silently weaken or
+/// DoS every login. Hashes outside this window fail closed instead:
+/// the floor is exactly what [`hash_verifier`] produces today
+/// (m = 19 MiB, t = 2, p = 1, v = 0x13, 32-byte output, 16-byte salt),
+/// the cap leaves room for a future parameter bump.
+fn stored_hash_params_ok(parsed: &PasswordHash<'_>) -> bool {
+    if parsed.algorithm.as_str() != "argon2id" || parsed.version != Some(19) {
+        return false;
+    }
+    let (Some(m), Some(t), Some(p)) = (
+        parsed.params.get_decimal("m"),
+        parsed.params.get_decimal("t"),
+        parsed.params.get_decimal("p"),
+    ) else {
+        return false;
+    };
+    if !(19 * 1024..=1024 * 1024).contains(&m)
+        || !(2..=10).contains(&t)
+        || !(1..=16).contains(&p)
+    {
+        return false;
+    }
+    // 16-byte salt encodes to 22 base64 chars; 32-byte output exactly.
+    let salt_ok = parsed
+        .salt
+        .map(|salt| (22..=64).contains(&salt.len()))
+        .unwrap_or(false);
+    let hash_ok = parsed.hash.map(|hash| hash.len() == 32).unwrap_or(false);
+    salt_ok && hash_ok
+}
+
+fn dummy_hash() -> &'static str {
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    DUMMY_HASH.get_or_init(|| {
+        // Fixed dummy input; the hash is generated once per process with
+        // the same parameters as real verifier hashes.
+        hash_verifier("umbra-dummy-verifier-for-timing-equalization")
+            .expect("argon2 hashing of dummy verifier")
+    })
+}
+
+/// Burn one full Argon2 verification so failure paths that cannot run
+/// the real check (malformed input, malformed/downgraded stored hash)
+/// cost the same as a genuine wrong-verifier attempt and do not become
+/// a timing oracle for account/hash state.
+fn burn_dummy_work() {
+    if let Ok(parsed) = PasswordHash::new(dummy_hash()) {
+        let _ = Argon2::default().verify_password(
+            b"umbra-dummy-verifier-for-timing-equalization",
+            &parsed,
+        );
+    }
+}
+
 /// Verify a verifier against a stored Argon2id PHC hash. Returns `false`
-/// for wrong verifiers and for malformed stored hashes alike; the
-/// comparison inside Argon2 verification is constant-time.
+/// for wrong verifiers and for malformed or parameter-downgraded stored
+/// hashes alike; the comparison inside Argon2 verification is
+/// constant-time, and every failure path costs one Argon2 run.
 pub fn verify_verifier(verifier: &str, stored_hash: &str) -> bool {
     if validate_verifier_shape(verifier).is_err() {
+        burn_dummy_work();
         return false;
     }
     let Ok(parsed) = PasswordHash::new(stored_hash) else {
+        burn_dummy_work();
         return false;
     };
+    if !stored_hash_params_ok(&parsed) {
+        burn_dummy_work();
+        return false;
+    }
     Argon2::default()
         .verify_password(verifier.as_bytes(), &parsed)
         .is_ok()
@@ -79,16 +148,19 @@ pub fn verify_verifier(verifier: &str, stored_hash: &str) -> bool {
 
 /// Perform a throwaway Argon2 verification so that login attempts for
 /// unknown usernames cost the same time as real ones. Always returns
-/// `false`. Call this on the unknown-user branch of login.
+/// `false`, and always does the full Argon2 work — even for a
+/// malformed-shape verifier, which must not short-circuit into a fast
+/// response distinguishable from a real attempt. Call this on the
+/// unknown-user branch of login.
 pub fn verify_verifier_dummy(verifier: &str) -> bool {
-    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
-    let hash = DUMMY_HASH.get_or_init(|| {
-        // Fixed dummy input; the hash is generated once per process with
-        // the same parameters as real verifier hashes.
-        hash_verifier("umbra-dummy-verifier-for-timing-equalization")
-            .expect("argon2 hashing of dummy verifier")
-    });
-    let _ = verify_verifier(verifier, hash);
+    let input = if validate_verifier_shape(verifier).is_ok() {
+        verifier
+    } else {
+        "umbra-dummy-verifier-for-timing-equalization"
+    };
+    if let Ok(parsed) = PasswordHash::new(dummy_hash()) {
+        let _ = Argon2::default().verify_password(input.as_bytes(), &parsed);
+    }
     false
 }
 
@@ -135,11 +207,14 @@ pub fn hash_session_token(token: &str) -> String {
     out
 }
 
-/// Constant-time string equality (for CSRF token comparison). Length
-/// inequality short-circuits; tokens are fixed-length so this leaks
-/// nothing useful.
+/// Constant-time string equality (for CSRF token comparison). Both
+/// sides are hashed first so the comparison is always over 32 bytes:
+/// neither length nor content leaks through timing, even if one side
+/// is an attacker-chosen value of arbitrary length.
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.as_bytes().ct_eq(b.as_bytes()).unwrap_u8() == 1
+    let digest_a = Sha256::digest(a.as_bytes());
+    let digest_b = Sha256::digest(b.as_bytes());
+    digest_a.ct_eq(&digest_b).unwrap_u8() == 1
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +342,21 @@ pub fn create_session(
     // Cap stored user-agent length; it is display-only in the session list.
     let user_agent = user_agent.map(|ua| ua.chars().take(256).collect::<String>());
     db.with_conn(|conn| {
+        // Prune this user's expired sessions, then evict the oldest
+        // live ones beyond the per-user cap (see MAX_SESSIONS_PER_USER).
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id = ?1 AND expires_at <= ?2",
+            rusqlite::params![user_id, now],
+        )?;
+        conn.execute(
+            // rowid breaks same-second ties by insertion order; the
+            // random UUID id would evict arbitrary sessions.
+            "DELETE FROM sessions WHERE user_id = ?1 AND id NOT IN (
+                 SELECT id FROM sessions WHERE user_id = ?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?2
+             )",
+            rusqlite::params![user_id, MAX_SESSIONS_PER_USER - 1],
+        )?;
         conn.execute(
             "INSERT INTO sessions (id, user_id, token_hash, user_agent, ip,
                                    created_at, last_seen_at, expires_at)
@@ -476,6 +566,66 @@ pub fn revoke_other_sessions(db: &Db, user_id: &str, keep_session_id: &str) -> A
     })
 }
 
+/// Rotate a session: atomically delete `old_session_id` (which must
+/// belong to `user_id`) and issue a fresh session token + CSRF token.
+/// Call this after every credential-grade change — password change,
+/// TOTP enable/disable — so a token issued before the change (possibly
+/// fixated or stolen) does not survive it. With `revoke_others`, every
+/// other session of the user dies too. Returns `None` (and creates
+/// nothing) if the old session is not the user's.
+///
+/// Coordinator wiring: the password-change and TOTP handlers must call
+/// this and attach the returned tokens as fresh `Set-Cookie` headers;
+/// today they keep the pre-change session alive.
+pub fn rotate_session(
+    db: &Db,
+    user_id: &str,
+    old_session_id: &str,
+    revoke_others: bool,
+    user_agent: Option<&str>,
+    ip: Option<&str>,
+) -> ApiResult<Option<CreatedSession>> {
+    let session = CreatedSession {
+        session_id: new_id(),
+        token: generate_session_token(),
+        csrf_token: generate_csrf_token(),
+        expires_at: now_unix() + SESSION_TTL_SECS,
+    };
+    let now = now_unix();
+    let user_agent = user_agent.map(|ua| ua.chars().take(256).collect::<String>());
+    let rotated = db.with_tx(|tx| -> ApiResult<bool> {
+        let deleted = tx.execute(
+            "DELETE FROM sessions WHERE id = ?1 AND user_id = ?2",
+            rusqlite::params![old_session_id, user_id],
+        )?;
+        if deleted == 0 {
+            return Ok(false);
+        }
+        if revoke_others {
+            tx.execute(
+                "DELETE FROM sessions WHERE user_id = ?1",
+                rusqlite::params![user_id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO sessions (id, user_id, token_hash, user_agent, ip,
+                                   created_at, last_seen_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+            rusqlite::params![
+                session.session_id,
+                user_id,
+                hash_session_token(&session.token),
+                user_agent,
+                ip,
+                now,
+                session.expires_at
+            ],
+        )?;
+        Ok(true)
+    })?;
+    Ok(rotated.then_some(session))
+}
+
 /// Delete the session behind a raw token (logout). Idempotent: unknown
 /// tokens are not an error.
 pub fn delete_session_by_token(db: &Db, token: &str) -> ApiResult<()> {
@@ -533,19 +683,32 @@ fn secure_attr(secure: bool) -> &'static str {
 }
 
 /// Extract one cookie value from a `Cookie` request header.
+///
+/// Duplicate cookies with the same name but *different* values fail
+/// closed (`None`): that is the signature of cookie tossing from a
+/// sibling subdomain (which can set `Domain=` cookies for the parent),
+/// and picking the first match would let the tossed value win
+/// depending on browser ordering. Identical duplicates are harmless
+/// and accepted.
 pub fn parse_cookie(cookie_header: &str, name: &str) -> Option<String> {
+    let mut found: Option<String> = None;
     for part in cookie_header.split(';') {
         let part = part.trim();
         if let Some((key, value)) = part.split_once('=') {
             if key.trim() == name {
                 let value = value.trim().trim_matches('"');
-                if !value.is_empty() {
-                    return Some(value.to_string());
+                if value.is_empty() {
+                    continue;
+                }
+                match &found {
+                    None => found = Some(value.to_string()),
+                    Some(previous) if previous == value => {}
+                    Some(_) => return None,
                 }
             }
         }
     }
-    None
+    found
 }
 
 /// Double-submit CSRF check for mutating requests: the `x-umbra-csrf`
@@ -567,10 +730,19 @@ pub fn check_csrf(cookie_header: Option<&str>, csrf_header: Option<&str>) -> Api
 /// in practice). Thread-safe; share one instance per limit class in app
 /// state. Windows are in-memory only — correct for the single-binary
 /// deployment, and limits reset on restart.
+/// Hard cap on distinct keys tracked at once. A spray of source IPs
+/// (trivial with IPv6 rotation) must not grow the map without bound;
+/// past the cap, new keys are rejected until entries expire. 100k
+/// distinct IPs per window is far beyond a self-hosted deployment.
+const MAX_RATE_LIMIT_KEYS: usize = 100_000;
+
 pub struct RateLimiter {
     limit: u32,
     window: Duration,
+    /// Keyed by SHA-256 of the caller's key, so stored keys are
+    /// fixed-size regardless of what callers pass.
     hits: Mutex<HashMap<String, VecDeque<Instant>>>,
+    last_cleanup: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for RateLimiter {
@@ -589,6 +761,7 @@ impl RateLimiter {
             limit,
             window,
             hits: Mutex::new(HashMap::new()),
+            last_cleanup: Mutex::new(None),
         }
     }
 
@@ -607,23 +780,39 @@ impl RateLimiter {
     /// recovers as soon as its oldest hit leaves the window.
     pub fn check(&self, key: &str) -> ApiResult<()> {
         let now = Instant::now();
+        let key = hash_session_token(key);
         let mut hits = self.hits.lock().expect("rate limiter mutex poisoned");
         // Opportunistic cleanup so a spray of distinct IPs cannot grow
-        // the map without bound.
+        // the map without bound — but at most once per window, or the
+        // cleanup scan itself becomes a CPU-amplification vector once
+        // the map is large (every check rescanning every key).
         if hits.len() > 10_000 {
-            let window = self.window;
-            hits.retain(|_, queue| {
-                while let Some(&front) = queue.front() {
-                    if now.duration_since(front) >= window {
-                        queue.pop_front();
-                    } else {
-                        break;
+            let mut last_cleanup = self
+                .last_cleanup
+                .lock()
+                .expect("rate limiter mutex poisoned");
+            let due = last_cleanup
+                .map(|last| now.duration_since(last) >= self.window)
+                .unwrap_or(true);
+            if due {
+                *last_cleanup = Some(now);
+                let window = self.window;
+                hits.retain(|_, queue| {
+                    while let Some(&front) = queue.front() {
+                        if now.duration_since(front) >= window {
+                            queue.pop_front();
+                        } else {
+                            break;
+                        }
                     }
-                }
-                !queue.is_empty()
-            });
+                    !queue.is_empty()
+                });
+            }
         }
-        let queue = hits.entry(key.to_string()).or_default();
+        if !hits.contains_key(&key) && hits.len() >= MAX_RATE_LIMIT_KEYS {
+            return Err(ApiError::TooManyRequests);
+        }
+        let queue = hits.entry(key).or_default();
         while let Some(&front) = queue.front() {
             if now.duration_since(front) >= self.window {
                 queue.pop_front();
@@ -748,6 +937,106 @@ mod tests {
         assert!(check_csrf(Some(header), Some("nope")).is_err());
         assert!(check_csrf(Some(header), None).is_err());
         assert!(check_csrf(None, Some("xyz")).is_err());
+
+        // Cookie tossing: duplicate name with different values fails
+        // closed; identical duplicates are fine.
+        assert_eq!(
+            parse_cookie("umbra_session=abc; umbra_session=evil", SESSION_COOKIE),
+            None
+        );
+        assert_eq!(
+            parse_cookie("umbra_session=abc; umbra_session=abc", SESSION_COOKIE).as_deref(),
+            Some("abc")
+        );
+        assert!(check_csrf(
+            Some("umbra_csrf=xyz; umbra_csrf=evil"),
+            Some("evil")
+        )
+        .is_err());
+        // Constant-time equality is length-agnostic.
+        assert!(constant_time_eq("abc", "abc"));
+        assert!(!constant_time_eq("abc", "abcd"));
+        assert!(!constant_time_eq("", "a"));
+    }
+
+    #[test]
+    fn verifier_rejects_downgraded_argon2_params() {
+        // A hash genuinely computed with weak parameters must not
+        // verify, even with the correct verifier.
+        let verifier = "dGVzdC12ZXJpZmllci0yNTYtYml0LXZhbHVlLWZvci10ZXN0cw==";
+        let salt_bytes: [u8; 16] = rand::rng().random();
+        let salt = SaltString::encode_b64(&salt_bytes).unwrap();
+        let weak = Argon2::new(
+            argon2::Algorithm::Argon2id,
+            argon2::Version::V0x13,
+            argon2::Params::new(8, 1, 1, Some(32)).unwrap(),
+        );
+        let weak_hash = weak
+            .hash_password(verifier.as_bytes(), &salt)
+            .unwrap()
+            .to_string();
+        assert!(!verify_verifier(verifier, &weak_hash));
+        // Short output (truncated hash) is likewise rejected.
+        let short = Argon2::new(
+            argon2::Algorithm::Argon2id,
+            argon2::Version::V0x13,
+            argon2::Params::new(19 * 1024, 2, 1, Some(16)).unwrap(),
+        );
+        let short_hash = short
+            .hash_password(verifier.as_bytes(), &salt)
+            .unwrap()
+            .to_string();
+        assert!(!verify_verifier(verifier, &short_hash));
+        // Malformed-shape dummy verify still returns false (and does
+        // the full Argon2 work internally).
+        assert!(!verify_verifier_dummy("x"));
+        assert!(!verify_verifier_dummy(&"x".repeat(10_000)));
+    }
+
+    #[test]
+    fn session_cap_evicts_oldest_and_rotation_kills_old_token() {
+        let db = Db::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO users (id, username, auth_salt, master_salt, verifier_hash,
+                                    quota_bytes, created_at, updated_at)
+                 VALUES ('u1', 'alice', 'a', 'm', 'h', 100, 1, 1),
+                        ('u2', 'bob', 'a', 'm', 'h', 100, 1, 1)",
+                [],
+            )?;
+            Ok::<_, ApiError>(())
+        })
+        .unwrap();
+
+        let first = create_session(&db, "u1", None, None).unwrap();
+        let mut last = first.clone();
+        for _ in 0..MAX_SESSIONS_PER_USER {
+            last = create_session(&db, "u1", None, None).unwrap();
+        }
+        assert_eq!(
+            list_sessions(&db, "u1", None).unwrap().len(),
+            MAX_SESSIONS_PER_USER as usize
+        );
+        assert!(authenticate(&db, &first.token).is_err());
+        assert!(authenticate(&db, &last.token).is_ok());
+
+        // Rotation: old token dies, new token works, others revoked.
+        let other = create_session(&db, "u1", None, None).unwrap();
+        let rotated = rotate_session(&db, "u1", &last.session_id, true, None, None)
+            .unwrap()
+            .expect("rotation of own session");
+        assert!(authenticate(&db, &last.token).is_err());
+        assert!(authenticate(&db, &other.token).is_err());
+        assert_eq!(
+            authenticate(&db, &rotated.token).unwrap().session_id,
+            rotated.session_id
+        );
+        assert_ne!(rotated.csrf_token, last.csrf_token);
+        // Foreign / unknown session ids rotate nothing.
+        assert!(rotate_session(&db, "u2", &rotated.session_id, true, None, None)
+            .unwrap()
+            .is_none());
+        assert!(authenticate(&db, &rotated.token).is_ok());
     }
 
     #[test]

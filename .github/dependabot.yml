@@ -1,0 +1,66 @@
+# Dependabot: weekly update PRs for every dependency surface.
+# Updates are proposals for human review — never auto-merged — so a
+# compromised or breaking release cannot land unreviewed. Security
+# updates are opened by GitHub as soon as an advisory matches,
+# independent of this schedule.
+# See docs/SUPPLY_CHAIN.md for the review/audit workflow.
+version: 2
+updates:
+  # Rust server crates (server/Cargo.toml + Cargo.lock)
+  - package-ecosystem: "cargo"
+    directory: "/server"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "deps(cargo)"
+    labels: ["dependencies", "rust"]
+
+  # Web frontend packages (web/package.json + package-lock.json)
+  - package-ecosystem: "npm"
+    directory: "/web"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "deps(npm)"
+    labels: ["dependencies", "web"]
+
+  # Base images in the Dockerfile (node / rust / debian) and the
+  # Caddy image in docker-compose.yml. NOTE: Dependabot's docker
+  # ecosystem scans Dockerfiles; compose-file images are covered by
+  # the "docker-compose" ecosystem below.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(docker)"
+    labels: ["dependencies", "docker"]
+
+  - package-ecosystem: "docker-compose"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(compose)"
+    labels: ["dependencies", "docker"]
+
+  # GitHub Actions used in workflows. This also keeps the full-SHA
+  # pins in the workflow current: Dependabot understands the
+  # `@<sha> # vX.Y.Z` form and bumps SHA + comment together.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(actions)"
+    labels: ["dependencies", "ci"]
