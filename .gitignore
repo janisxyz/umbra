@@ -1,0 +1,42 @@
+# ---- Rust (server/) ----
+server/target/
+**/*.rs.bk
+
+# ---- Node / Vite (web/) ----
+web/node_modules/
+web/dist/
+web/.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ---- Umbra runtime data (never commit a live instance) ----
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# ---- Secrets / local config ----
+.env
+.env.*
+!.env.example
+Caddyfile
+
+# ---- Backups ----
+umbra-backup-*.tar.gz
+*.tar.gz.bak
+
+# ---- Editors / OS ----
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# ---- Misc build/test output ----
+coverage/
+*.log

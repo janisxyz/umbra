@@ -1,0 +1,101 @@
+# Umbra — single-service deployment.
+#
+#   docker compose up -d --build        # http://localhost:8080
+#   docker compose --profile tls up -d  # + Caddy with automatic HTTPS
+#
+# Data (SQLite DB + local-storage chunks) lives in the `umbra-data`
+# volume. Back it up as a unit — see "Backups" in README.md.
+
+services:
+  umbra:
+    build: .
+    image: umbra:latest
+    container_name: umbra
+    restart: unless-stopped
+    ports:
+      # Localhost only by default. For LAN/internet access, prefer the
+      # Caddy TLS profile below over publishing this port directly:
+      # the auth verifier and session cookie assume TLS in transit.
+      - "127.0.0.1:8080:8080"
+    environment:
+      UMBRA_BIND: "0.0.0.0:8080"
+      UMBRA_DATA_DIR: "/data"
+      UMBRA_DB: "/data/umbra.db"
+      UMBRA_WEB_DIR: "/app/web/dist"
+      # Per-user quota in bytes (default 10 GiB).
+      UMBRA_QUOTA_BYTES: "10737418240"
+      # Set to "0" once your accounts exist, unless this is a public
+      # instance.
+      UMBRA_ALLOW_REGISTER: "1"
+      # IMPORTANT: set to "1" when serving behind TLS (Caddy profile or
+      # your own reverse proxy) so the session cookie is Secure-only.
+      # Keep "0" only for plain-HTTP localhost use — with "1" over
+      # http:// (non-localhost), browsers will not send the cookie back
+      # and login will appear to not stick.
+      UMBRA_COOKIE_SECURE: "0"
+      # Chunk storage: "local" (in the volume) or "s3". For S3, set
+      # UMBRA_STORAGE: "s3" and uncomment/fill in the UMBRA_S3_* values.
+      # Keep real secrets out of version control — use a .env file
+      # (gitignored) or your secret manager instead of literals here.
+      UMBRA_STORAGE: "local"
+      # UMBRA_S3_BUCKET: "my-umbra-chunks"
+      # UMBRA_S3_REGION: "eu-central-1"
+      # UMBRA_S3_ENDPOINT: "https://s3.example-provider.com"
+      # UMBRA_S3_ACCESS_KEY: "${UMBRA_S3_ACCESS_KEY:-}"
+      # UMBRA_S3_SECRET_KEY: "${UMBRA_S3_SECRET_KEY:-}"
+    volumes:
+      - umbra-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  # Optional TLS termination with Caddy (automatic Let's Encrypt).
+  #
+  # To use:
+  #   1. Create ./Caddyfile next to this file:
+  #
+  #          files.example.com {
+  #              reverse_proxy umbra:8080
+  #          }
+  #
+  #      (Replace files.example.com with your domain; it must resolve
+  #      to this host, and ports 80/443 must reach it.)
+  #   2. On the umbra service above, set UMBRA_COOKIE_SECURE: "1" and
+  #      remove its ports: mapping so it is reachable only via Caddy.
+  #   3. Start with:  docker compose --profile tls up -d --build
+  caddy:
+    image: caddy:2-alpine
+    container_name: umbra-caddy
+    restart: unless-stopped
+    profiles: ["tls"]
+    depends_on:
+      - umbra
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  umbra-data:
+  caddy-data:
+  caddy-config:
